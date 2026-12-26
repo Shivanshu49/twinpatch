@@ -5,7 +5,7 @@ mod common;
 use std::io::{Read, Write};
 use std::process::Child;
 
-use common::{Project, Run, assert_clean, finish};
+use common::{Project, Run, assert_clean, finish, send_signal};
 
 const HELLO: &[&str] = &[
     "write:hello.txt=from a\\n",
@@ -234,4 +234,30 @@ fn needs_two_different_known_agents() {
         let run = project.run(&["race", "go"], "y\n");
         assert!(!run.ok && run.err.contains(word), "{run:?}");
     }
+}
+
+#[test]
+fn ctrl_c_works_at_every_question() {
+    let project = two_agents(HELLO, OTHER, "");
+    // At the first question, nothing runs yet.
+    let mut child = project.start(&["race", "go"]);
+    let mut byte = [0];
+    let mut text = Vec::new();
+    while !text.ends_with(b"[y/N] ") {
+        assert_eq!(child.stdout.as_mut().unwrap().read(&mut byte).unwrap(), 1);
+        text.push(byte[0]);
+    }
+    // The input stays open, so only the signal can end twinpatch.
+    let stdin = child.stdin.take();
+    send_signal("INT", child.id());
+    assert!(!finish(child).ok);
+    drop(stdin);
+
+    // At the menu, the worktrees exist and must go away.
+    let mut child = start_race(&project);
+    let stdin = child.stdin.take();
+    send_signal("INT", child.id());
+    assert!(!finish(child).ok);
+    drop(stdin);
+    assert_clean(&project);
 }

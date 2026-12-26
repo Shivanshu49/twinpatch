@@ -1,6 +1,6 @@
 [package]
 name = "twinpatch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Give one coding task to two AI agents, compare the results, keep the better one."
@@ -9,6 +9,7 @@ publish = false # Step 8 of ROADMAP.md decides about a release.
 [dependencies]
 agent-client-protocol = { version = "5.10", features = ["process"] }
 clap = { version = "4.6", features = ["derive"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"

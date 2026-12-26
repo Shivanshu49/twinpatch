@@ -8,6 +8,7 @@ mod race;
 mod ui;
 mod workspace;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -15,9 +16,11 @@ use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
+use agent::Stop;
 use config::Config;
 use race::{Racer, Task};
 use ui::plain::Plain;
+use ui::screen::End;
 use workspace::{Project, Run};
 
 /// Give one coding task to two AI agents, compare the results, keep the better one.
@@ -35,7 +38,12 @@ enum Command {
     /// Check git, Node.js and each agent
     Doctor,
     /// Give one task to two agents, compare the results and pick one
-    Race { task: String },
+    Race {
+        task: String,
+        /// Use plain text also in a terminal, without the full screen
+        #[arg(long)]
+        plain: bool,
+    },
     /// Remove old worktrees and stop lost processes
     Clean,
     /// Send one prompt to one agent. It works in a temporary copy, so your project does not change
@@ -65,7 +73,7 @@ async fn main() -> ExitCode {
         } => return process::guard(parent, &folder, &command).await,
         Command::Init => init(),
         Command::Doctor => doctor(),
-        Command::Race { task } => race(&task).await,
+        Command::Race { task, plain } => race(&task, plain).await,
         Command::Clean => clean().await,
         Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
     };
@@ -175,7 +183,7 @@ fn find_program(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn race(prompt: &str) -> Result<(), String> {
+async fn race(prompt: &str, plain: bool) -> Result<(), String> {
     let (project, config) = open_project()?;
     let names = config.racers()?;
     project.check_clean()?;
@@ -184,38 +192,76 @@ async fn race(prompt: &str) -> Result<(), String> {
     screen.line("A race uses about double the credits, because two agents do the same work.");
     screen.commands(&config, &names)?;
     let stop = stop_on_signal()?;
-    if !screen.confirm("Start the race?").await {
+    if !confirm_start(&mut screen, "Start the race?", &stop).await? {
         return Ok(());
     }
 
     let mut run = Run::create(&project)?;
     let (sender, events) = mpsc::channel(100);
-    let mut racers = Vec::new();
+    let mut tasks = Vec::new();
     for name in names {
-        racers.push(Task::prepare(&run, &config, name, prompt)?);
+        tasks.push(Task::prepare(&run, &config, name, prompt)?);
     }
-    let racers: Vec<Racer> = racers
+    let mut racers: Vec<Racer> = tasks
         .into_iter()
         .map(|task| Racer::start(task, sender.clone(), stop.clone()))
         .collect();
-    let finish = async {
-        let mut outcomes = Vec::new();
+    drop(sender);
+
+    let mut outcomes = Vec::new();
+    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let result = if is_terminal && !plain {
+        let end = ui::screen::race(
+            &project,
+            &run,
+            prompt,
+            &mut racers,
+            events,
+            stop,
+            &mut outcomes,
+        )
+        .await;
         for racer in racers {
+            println!("Stopping {}...", racer.name);
+            racer.stop();
             outcomes.push(racer.finish().await);
         }
-        outcomes
-    };
-    let outcomes = screen.show(events, finish).await;
-    let result = if *stop.borrow() {
-        Err("stopped".into())
+        screen.line(&ui::table(&outcomes));
+        end.map(|end| match end {
+            End::Applied(name) => screen.applied(&name),
+            End::Quit(error) => {
+                if let Some(error) = error {
+                    screen.line(&error);
+                }
+                screen.line("Nothing was applied.");
+            }
+        })
     } else {
-        tokio::select! {
-            result = screen.choose(&project, &run, &outcomes) => result,
-            () = agent::stopped(stop) => Err("stopped".into()),
+        let finish = async {
+            for racer in racers {
+                outcomes.push(racer.finish().await);
+            }
+        };
+        screen.show(events, finish).await;
+        if *stop.borrow() {
+            Err("stopped".into())
+        } else {
+            tokio::select! {
+                result = screen.choose(&project, &run, &outcomes) => result,
+                () = agent::stopped(stop) => Err("stopped".into()),
+            }
         }
     };
     run.remove()?;
     result
+}
+
+/// Asks before twinpatch uses credits. Ctrl+C works here too.
+async fn confirm_start(screen: &mut Plain, question: &str, stop: &Stop) -> Result<bool, String> {
+    tokio::select! {
+        yes = screen.confirm(question) => Ok(yes),
+        () = agent::stopped(stop.clone()) => Err("stopped".into()),
+    }
 }
 
 async fn clean() -> Result<(), String> {
@@ -242,7 +288,7 @@ fn current_folder() -> Result<PathBuf, String> {
 
 /// Listens for Ctrl+C, a normal kill and a closed terminal.
 /// Without this, twinpatch would end at once and could not stop the agents.
-fn stop_on_signal() -> Result<agent::Stop, String> {
+fn stop_on_signal() -> Result<Stop, String> {
     let (sender, stop) = watch::channel(false);
     for kind in [
         SignalKind::interrupt(),

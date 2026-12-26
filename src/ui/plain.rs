@@ -79,7 +79,7 @@ impl Plain {
         run: &Run,
         outcomes: &[Outcome],
     ) -> Result<(), String> {
-        self.line(&format!("\n{}", table(outcomes)));
+        self.line(&format!("\n{}", super::table(outcomes)));
         for outcome in outcomes {
             if let Some(error) = &outcome.error {
                 self.line(&format!("{} failed: {error}", outcome.name));
@@ -119,10 +119,7 @@ impl Plain {
                     }
                     match project.apply(run, name, &outcome.patch) {
                         Ok(()) => {
-                            self.line(&format!(
-                                "The changes of {name} are in your project, not committed. \
-                                 Read them with `git diff`."
-                            ));
+                            self.applied(name);
                             return Ok(());
                         }
                         Err(error) => self.line(&format!("Not applied: {error}")),
@@ -134,6 +131,12 @@ impl Plain {
                 },
             }
         }
+    }
+
+    pub fn applied(&mut self, name: &str) {
+        self.line(&format!(
+            "The changes of {name} are in your project, not committed. Read them with `git diff`."
+        ));
     }
 
     /// Shows the diff, and the output of a failed check.
@@ -225,27 +228,4 @@ impl Plain {
             println!();
         }
     }
-}
-
-/// The comparison: one column for each agent.
-fn table(outcomes: &[Outcome]) -> String {
-    let row = |title: &str, cell: &dyn Fn(&Outcome) -> String| {
-        let cells: String = outcomes
-            .iter()
-            .map(|o| format!("{:<20}", cell(o)))
-            .collect();
-        format!("{title:<10}{cells}").trim_end().to_string() + "\n"
-    };
-    row("", &|o| o.name.clone())
-        + &row("Tests", &Outcome::tests)
-        + &row("Time", &|o| duration(o.time))
-        + &row("Files", &|o| o.patch.files.len().to_string())
-        + &row("Lines", &|o| {
-            format!("+{} -{}", o.patch.added, o.patch.removed)
-        })
-}
-
-fn duration(time: Duration) -> String {
-    let seconds = time.as_secs();
-    format!("{}m {:02}s", seconds / 60, seconds % 60)
 }

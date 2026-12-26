@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::agent::{self, Event, Events, Stop};
 use crate::check::{self, Check};
 use crate::config::Config;
+use crate::ui::duration;
 use crate::workspace::{Patch, Run, Worktree};
 
 /// Everything that one agent needs for its work.
@@ -37,7 +39,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn new(name: String) -> Self {
+    pub fn new(name: String) -> Self {
         Self {
             name,
             error: None,
@@ -47,8 +49,19 @@ impl Outcome {
         }
     }
 
+    /// The rows of the comparison: a title and a value.
+    pub fn rows(&self) -> [(&'static str, String); 4] {
+        let patch = &self.patch;
+        [
+            ("Tests", self.tests()),
+            ("Time", duration(self.time)),
+            ("Files", patch.files.len().to_string()),
+            ("Lines", format!("+{} -{}", patch.added, patch.removed)),
+        ]
+    }
+
     /// The result of the check in a few words.
-    pub fn tests(&self) -> String {
+    fn tests(&self) -> String {
         match (&self.error, &self.check) {
             (Some(_), _) => "no result".into(),
             (None, Some(check)) => check.result.clone(),
@@ -147,22 +160,41 @@ impl Task {
 /// One agent at work, in its own background task.
 pub struct Racer {
     pub name: String,
+    stop: watch::Sender<bool>,
     work: JoinHandle<Outcome>,
 }
 
 impl Racer {
-    pub fn start(task: Task, events: Events, stop: Stop) -> Self {
+    /// Starts the work. It ends early after `stop_all`, or after a call of `stop`.
+    pub fn start(task: Task, events: Events, stop_all: Stop) -> Self {
+        let (stop, receiver) = watch::channel(false);
+        let forward = stop.clone();
+        tokio::spawn(async move {
+            agent::stopped(stop_all).await;
+            let _ = forward.send(true);
+        });
         Self {
             name: task.name.clone(),
-            work: tokio::spawn(task.work(events, stop)),
+            stop,
+            work: tokio::spawn(task.work(events, receiver)),
         }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.work.is_finished()
     }
 
     /// Waits for the result.
     pub async fn finish(self) -> Outcome {
-        self.work.await.unwrap_or_else(|error| Outcome {
-            error: Some(format!("internal error: {error}")),
-            ..Outcome::new(self.name)
-        })
+        match self.work.await {
+            Ok(outcome) => outcome,
+            // twinpatch never cancels the task, so this is a crash ("panic") in it.
+            // Continue the crash here, so that twinpatch stops and cleans up.
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
     }
 }

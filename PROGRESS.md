@@ -7,7 +7,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 2. Talk to one agent | Done with the fake agent. The check with real Claude Code is open |
 | 3. Worktree, diff, check | Done |
 | 4. Race (v0.1) | Done with the fake agent. Three real tasks are open |
-| 5. Terminal screen (v0.2) | Not started |
+| 5. Terminal screen (v0.2) | Done with the fake agent |
 | 6. History and cost (v0.3) | Not started |
 | 7. Team mode (v0.4) | Not started |
 
@@ -41,9 +41,18 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **The cost row comes in Step 6.** USAGE.md shows it in v0.1, but PLAN.md puts it in v0.3.
 - **Memory:** about 14 MB for twinpatch and 9 MB for each of the two guards, measured in a debug build with fake agents. The target is less than 50 MB.
 
+### Step 5
+
+- **`race` uses the screen if it runs in a terminal.** `race --plain` keeps the plain text output.
+- **`crossterm` is not a direct dependency.** `ratatui` already contains it.
+- **`q` must be pressed twice**, because it deletes results that are not applied.
+- **`a` works only when no agent is working any more.** Wait for the other agent, or stop it with `x`.
+- **`y` works only after the end of the question was visible.** A long command cannot hide its last part.
+- **The unit tests draw to a test terminal of 80x24.** A script also drove the real program in a pseudo terminal: apply, question, stop, quit, Ctrl+C, kill and a forced crash. The terminal was normal again each time. This script is not in the repository, because it needs Python.
+
 ## Open problems
 
-- **The terms of OpenAI for Codex are not checked.** The roadmap says to read them before Step 4. Read them before you use Codex here.
+- **The terms of OpenAI for Codex are not checked.** The roadmap says to read them before Step 4. Read them before you use Codex here. A web search on 27 December 2026 found no text from OpenAI about ACP or other clients. Start at https://help.openai.com/en/articles/11369540 and https://developers.openai.com/codex/auth.
 
 - **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race` and `team` show the commands before they start. `ask` does not.
 
