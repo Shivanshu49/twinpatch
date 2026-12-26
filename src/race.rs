@@ -144,9 +144,9 @@ impl Task {
         let _ = events.send((self.name.clone(), event)).await;
     }
 
-    /// Runs the setup command, if there is one. It runs only one time in each worktree.
+    /// Runs the setup command, if there is one. After a success it does not run again.
     pub async fn run_setup(&mut self, events: &Events, stop: &Stop) -> Result<(), String> {
-        let Some(setup) = self.setup.take() else {
+        let Some(setup) = &self.setup else {
             return Ok(());
         };
         self.stage(events, "setup").await;
@@ -154,7 +154,7 @@ impl Task {
         let result = check::run(
             &self.run,
             folder,
-            &setup,
+            setup,
             &self.log,
             self.limit,
             stop.clone(),
@@ -163,7 +163,10 @@ impl Task {
         if !result.passed {
             return Err(format!("setup: {}\n{}", result.result, result.output));
         }
-        self.worktree.mark_start()
+        self.worktree.mark_start()?;
+        // Only now, so that a retry repeats a setup that failed.
+        self.setup = None;
+        Ok(())
     }
 
     pub async fn run_agent(

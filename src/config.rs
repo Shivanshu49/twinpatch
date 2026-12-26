@@ -126,9 +126,19 @@ impl Config {
             });
         }
         // Agent names become folder names and branch names, so "../x" must not be possible.
-        if let Some(name) = config.agents.keys().find(|name| !is_simple_name(name)) {
+        // Role names are visible when the user approves something, so they have the same rule.
+        let mut names = config.agents.keys().chain(config.roles.keys());
+        if let Some(name) = names.find(|name| !is_simple_name(name)) {
             return Err(format!(
-                "agent name {name:?} is not allowed. Use letters, numbers, - and _"
+                "the name {name:?} is not allowed. Use letters, numbers, - and _"
+            ));
+        }
+        let mut models = config.roles.values().filter_map(|role| role.model.as_ref());
+        if let Some(model) =
+            models.find(|model| model.is_empty() || crate::agent::one_line(model) != **model)
+        {
+            return Err(format!(
+                "the model {model:?} is empty, or has a line break or a control code"
             ));
         }
         for minutes in [
@@ -225,6 +235,24 @@ pub fn is_simple_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_cannot_change_the_terminal() {
+        let role = |name: &str, model: &str| {
+            Config::parse(&format!(
+                "[roles.{name:?}]\nagent = \"claude\"\nmodel = \"{model}\""
+            ))
+        };
+        assert!(role("worker", "Small Model 4.5 [1m]").is_ok());
+        for (name, model) in [
+            ("worker", "\\u001b[2Jfake"),
+            ("worker", "two\\nlines"),
+            ("worker", ""),
+            ("a b", "small"),
+        ] {
+            assert!(role(name, model).is_err(), "{name} {model}");
+        }
+    }
 
     #[test]
     fn has_defaults_and_accepts_changes() {

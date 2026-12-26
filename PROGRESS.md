@@ -73,7 +73,11 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **Internal commits.** twinpatch puts the results together in git commits that no branch points to. They have the author "twinpatch". git removes them later by itself.
 - **Team mode uses plain text,** and its runs are not in `stats`, because `stats` is about which agent wins a race.
 - **"Time" is the planner's time plus the time from your approval to the review.** It includes the time in which twinpatch waits for your answers in between. The line "Agents" counts only the work.
-- **Two bugs found in this step, both with a test now.** In plain text, an open question could stop the other agent, and the wait counted as its work.
+- **Bugs found in this step, each with a test now:**
+  - An open question could stop the other agent in plain text, and the wait counted as its work.
+  - After some conflicts, git left a file in your project. twinpatch now tries every result in an empty folder of its own.
+  - After a failed setup, the retry worked without the setup.
+  - A role or model name in `twinpatch.toml` could contain terminal control codes, and so change what you see before you approve. Such names are an error now.
 
 ## Open problems
 

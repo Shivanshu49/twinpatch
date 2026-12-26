@@ -192,6 +192,35 @@ fn a_failed_check_gets_one_retry_with_the_output() {
 }
 
 #[test]
+fn a_retry_also_repeats_a_failed_setup() {
+    let project = team(
+        &plan(&[task(
+            "T1",
+            "do:need:tool.txt do:write:a.txt=1",
+            "a.txt",
+            "",
+            "true",
+        )]),
+        &[],
+        &[],
+    );
+    // The setup fails only the first time, like a download without a network.
+    let mark = project.base.join("second-time");
+    let setup = format!(
+        "[project]\nsetup = 'test -f {0} || {{ touch {0}; exit 1; }}; touch tool.txt'\n",
+        mark.display()
+    );
+    let settings = project.read("twinpatch.toml");
+    project.write("twinpatch.toml", &settings.replace("[project]\n", &setup));
+    project.commit();
+    let run = go(&project, "y\ny\na\n");
+    assert!(run.ok, "{run:?}");
+    assert!(!run.out.contains("Try again?"), "{run:?}");
+    assert_eq!(project.read("a.txt"), "1");
+    assert!(!project.root.join("tool.txt").exists());
+}
+
+#[test]
 fn after_two_failures_the_user_decides() {
     let project = team(
         &plan(&[
