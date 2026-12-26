@@ -6,7 +6,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 |---|---|
 | 2. Talk to one agent | Done with the fake agent. The check with real Claude Code is open |
 | 3. Worktree, diff, check | Done |
-| 4. Race (v0.1) | Not started |
+| 4. Race (v0.1) | Done with the fake agent. Three real tasks are open |
 | 5. Terminal screen (v0.2) | Not started |
 | 6. History and cost (v0.3) | Not started |
 | 7. Team mode (v0.4) | Not started |
@@ -30,7 +30,20 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **Timeouts can be fractions**, for example `0.5`. The tests use this to be fast.
 - **git hooks do not run** for the internal git commands of twinpatch.
 
+### Step 4
+
+- **A race asks before it starts** (PLAN.md section 10) and shows every command from `twinpatch.toml`.
+- **twinpatch tries a result on a copy of the git index first.** If there is a conflict, your project does not change, and the changes are saved in `~/.cache/twinpatch/saved/`.
+- **twinpatch does not apply over uncommitted work.** It asks you to commit or stash first, and you can choose again.
+- **After "apply", new files are marked with `git add -N`,** so that `git diff` shows them, as USAGE.md says. Because of this, `git stash` needs `git add -A` first.
+- **An agent that fails has no result to apply,** also if it changed some files before it failed.
+- **`doctor` does not start agents.** It only looks for their programs. It cannot see if you are signed in.
+- **The cost row comes in Step 6.** USAGE.md shows it in v0.1, but PLAN.md puts it in v0.3.
+- **Memory:** about 14 MB for twinpatch and 9 MB for each of the two guards, measured in a debug build with fake agents. The target is less than 50 MB.
+
 ## Open problems
+
+- **The terms of OpenAI for Codex are not checked.** The roadmap says to read them before Step 4. Read them before you use Codex here.
 
 - **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race` and `team` show the commands before they start. `ask` does not.
 

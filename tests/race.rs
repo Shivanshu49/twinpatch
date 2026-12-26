@@ -1,0 +1,237 @@
+//! The full race with two fake agents.
+#![allow(clippy::unwrap_used)]
+mod common;
+
+use std::io::{Read, Write};
+use std::process::Child;
+
+use common::{Project, Run, assert_clean, finish};
+
+const HELLO: &[&str] = &[
+    "write:hello.txt=from a\\n",
+    "write:README.md=one\\nTWO\\nthree\\n",
+];
+const OTHER: &[&str] = &["write:other.txt=from b\\n"];
+
+fn two_agents(a: &[&str], b: &[&str], project: &str) -> Project {
+    let settings = format!("[race]\nagents = [\"a\", \"b\"]\n[project]\n{project}");
+    Project::with_agents(&[("a", a), ("b", b)], &settings)
+}
+
+#[test]
+fn compares_two_results_and_applies_one() {
+    let project = two_agents(HELLO, OTHER, "check = 'test -f hello.txt'");
+    let head = project.git(&["rev-parse", "HEAD"]);
+    let run = project.run(&["race", "add hello"], "y\n1\n2\na\n1\n");
+    assert!(run.ok, "{run:?}");
+    let row = |name: &str| {
+        let line = run.out.lines().find(|line| line.starts_with(name));
+        let words = line.unwrap_or_else(|| panic!("no row {name}: {run:?}"));
+        words
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row("Tests "), ["Tests", "pass", "fail", "(1)"]);
+    assert_eq!(row("Files "), ["Files", "2", "1"]);
+    assert_eq!(row("Lines "), ["Lines", "+2", "-1", "+1", "-0"]);
+    assert!(run.out.contains("+from a") && run.out.contains("+from b"));
+
+    // The result is in the project, but not committed and not staged.
+    assert_eq!(project.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(project.read("hello.txt"), "from a\n");
+    assert_eq!(project.read("README.md"), "one\nTWO\nthree\n");
+    assert!(!project.root.join("other.txt").exists());
+    // USAGE.md says that `git diff` shows the result. That includes the new file.
+    let diff = project.git(&["diff"]);
+    assert!(diff.contains("+from a") && diff.contains("+TWO"), "{diff}");
+    assert_eq!(project.git(&["diff", "--cached"]), "");
+    // git cannot stash files that `git diff` shows as new, so add them first.
+    project.git(&["add", "-A"]);
+    project.git(&["stash", "-q"]);
+    assert_clean(&project);
+}
+
+#[test]
+fn both_agents_work_at_the_same_time() {
+    // Each agent waits for the other one. One after the other, this would never finish.
+    let place = std::env::temp_dir().join(format!("twinpatch-meet-{}", std::process::id()));
+    std::fs::create_dir_all(&place).unwrap();
+    let (a, b) = (
+        format!("meet:{}/a", place.display()),
+        format!("meet:{}/b", place.display()),
+    );
+    let project = two_agents(&[&a, HELLO[0]], &[&b, OTHER[0]], "");
+    let run = project.run(&["race", "go"], "y\nq\n");
+    std::fs::remove_dir_all(&place).unwrap();
+    assert!(run.ok, "{run:?}");
+    assert!(!run.out.contains("failed"), "{run:?}");
+    assert_clean(&project);
+}
+
+#[test]
+fn nothing_changes_without_a_choice() {
+    let project = two_agents(HELLO, OTHER, "");
+    for input in ["y\nq\n", "y\n", "y\na\nx\nq\n"] {
+        let run = project.run(&["race", "go"], input);
+        assert!(run.ok, "{run:?}");
+        assert!(run.out.contains("Tests"), "{run:?}");
+        assert_clean(&project);
+    }
+}
+
+#[test]
+fn asks_before_it_uses_credits_and_shows_the_commands() {
+    let project = two_agents(&["say:started"], &["say:started"], "check = 'my-check'");
+    for input in ["n\n", ""] {
+        let run = project.run(&["race", "go"], input);
+        assert!(run.out.contains("credits"), "{run:?}");
+        assert!(run.out.contains("my-check") && run.out.contains("fake_agent"));
+        assert!(!run.out.contains("] started"), "{run:?}");
+    }
+    assert_clean(&project);
+}
+
+#[test]
+fn one_agent_fails_and_the_other_continues() {
+    let project = two_agents(&["crash"], &["wait:300", OTHER[0]], "");
+    let run = project.run(&["race", "go"], "y\na\n1\na\n2\n");
+    assert!(run.ok, "{run:?}");
+    assert!(run.out.contains("a failed"), "{run:?}");
+    assert!(run.out.contains("a has no changes"), "{run:?}");
+    assert_eq!(project.read("other.txt"), "from b\n");
+}
+
+#[test]
+fn both_agents_fail() {
+    let project = two_agents(&["crash"], &["signed-out"], "");
+    let run = project.run(&["race", "go"], "y\n");
+    assert!(!run.ok, "{run:?}");
+    assert!(run.out.contains("not signed in"), "{run:?}");
+    assert_clean(&project);
+}
+
+#[test]
+fn permission_questions_name_the_agent() {
+    let project = two_agents(&["ask:a.txt=1"], &["say:hi"], "");
+    let run = project.run(&["race", "go"], "y\ny\nq\n");
+    assert!(run.out.contains("[a] asks for permission"), "{run:?}");
+    assert!(run.out.contains("answer=once"), "{run:?}");
+}
+
+/// Reads the output until the menu is visible.
+fn wait_for_menu(child: &mut Child) -> String {
+    let (mut text, mut byte) = (Vec::new(), [0]);
+    while !text.ends_with(b"keep none ") {
+        let size = child.stdout.as_mut().unwrap().read(&mut byte).unwrap();
+        assert!(size > 0, "{}", String::from_utf8_lossy(&text));
+        text.push(byte[0]);
+    }
+    String::from_utf8(text).unwrap()
+}
+
+fn start_race(project: &Project) -> Child {
+    let mut child = project.start(&["race", "go"]);
+    child.stdin.as_mut().unwrap().write_all(b"y\n").unwrap();
+    wait_for_menu(&mut child);
+    child
+}
+
+#[test]
+fn a_conflict_changes_nothing_and_saves_the_result() {
+    let project = two_agents(HELLO, OTHER, "");
+    let mut child = start_race(&project);
+    // During the race, the user commits a different change to the same line.
+    project.write("README.md", "one\nMINE\nthree\n");
+    project.commit();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"a\n1\n").unwrap();
+    let text = wait_for_menu(&mut child);
+    assert!(
+        text.contains("conflict") && text.contains("not changed"),
+        "{text}"
+    );
+    let run: Run = finish(child);
+    assert!(run.ok, "{run:?}");
+    assert_eq!(project.read("README.md"), "one\nMINE\nthree\n");
+    assert!(!project.root.join("hello.txt").exists());
+
+    // The message names a file with the changes.
+    let saved = text
+        .split_whitespace()
+        .find(|word| word.ends_with(".patch"));
+    let saved = std::fs::read_to_string(saved.unwrap()).unwrap();
+    assert!(saved.contains("+TWO"));
+    std::fs::remove_dir_all(project.cache().join("twinpatch/saved")).unwrap();
+    assert_clean(&project);
+}
+
+#[test]
+fn a_new_commit_without_conflict_is_fine() {
+    let project = two_agents(HELLO, OTHER, "");
+    let mut child = start_race(&project);
+    project.write("mine.txt", "my work\n");
+    project.commit();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"a\n1\n").unwrap();
+    assert!(finish(child).ok);
+    assert_eq!(project.read("mine.txt"), "my work\n");
+    assert_eq!(project.read("hello.txt"), "from a\n");
+}
+
+#[test]
+fn does_not_apply_over_uncommitted_work() {
+    let project = two_agents(HELLO, OTHER, "");
+    let mut child = start_race(&project);
+    project.write("README.md", "my unsaved work\n");
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"a\n1\n").unwrap();
+    let text = wait_for_menu(&mut child);
+    assert!(text.contains("uncommitted"), "{text}");
+    assert!(finish(child).ok);
+    assert_eq!(project.read("README.md"), "my unsaved work\n");
+    assert!(!project.root.join("hello.txt").exists());
+}
+
+#[test]
+fn applies_binary_deleted_and_executable_files() {
+    let project = two_agents(
+        &["binary:data.bin", "delete:README.md", "script:run.sh"],
+        &[],
+        "",
+    );
+    let run = project.run(&["race", "go"], "y\na\n1\n");
+    assert!(run.ok, "{run:?}");
+    let bytes = std::fs::read(project.root.join("data.bin")).unwrap();
+    assert_eq!(bytes, [0, 159, 255, 10, 0]);
+    assert!(!project.root.join("README.md").exists());
+    let mode = std::fs::metadata(project.root.join("run.sh")).unwrap();
+    assert!(std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o100 != 0);
+}
+
+#[test]
+fn works_with_unusual_git_settings() {
+    let project = two_agents(HELLO, OTHER, "");
+    project.git(&["config", "diff.noprefix", "true"]);
+    project.git(&["config", "color.ui", "always"]);
+    project.git(&["config", "diff.external", "false"]);
+    project.write("sub/file.txt", "x\n");
+    project.commit();
+    let run = project.run(&["race", "go"], "y\na\n1\n");
+    assert!(run.ok, "{run:?}");
+    assert_eq!(project.read("hello.txt"), "from a\n");
+}
+
+#[test]
+fn needs_two_different_known_agents() {
+    for (agents, word) in [
+        ("[\"a\"]", "two"),
+        ("[\"a\", \"a\"]", "two"),
+        ("[\"a\", \"nobody\"]", "nobody"),
+    ] {
+        let settings = format!("[race]\nagents = {agents}");
+        let project = Project::with_agents(&[("a", &[])], &settings);
+        let run = project.run(&["race", "go"], "y\n");
+        assert!(!run.ok && run.err.contains(word), "{run:?}");
+    }
+}

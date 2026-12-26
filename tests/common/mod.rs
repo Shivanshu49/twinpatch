@@ -147,6 +147,15 @@ impl From<Output> for Run {
     }
 }
 
+/// Nothing of a run is left: no folder, no worktree, no branch, and a clean project.
+pub fn assert_clean(project: &Project) {
+    assert_eq!(project.git(&["status", "--porcelain"]), "");
+    assert_eq!(project.git(&["worktree", "list"]).lines().count(), 1);
+    assert_eq!(project.git(&["branch", "--list", "twinpatch/*"]), "");
+    let runs = std::fs::read_dir(project.cache().join("twinpatch"));
+    assert_eq!(runs.map_or(0, |runs| runs.count()), 0);
+}
+
 /// Waits for the end of twinpatch, but not forever.
 pub fn finish(mut child: Child) -> Run {
     let (id, done) = (child.id(), Arc::new(AtomicBool::new(false)));

@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use tokio::task::JoinHandle;
+
 use crate::agent::{self, Event, Events, Stop};
 use crate::check::{self, Check};
 use crate::config::Config;
@@ -34,6 +36,28 @@ pub struct Outcome {
     pub time: Duration,
 }
 
+impl Outcome {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            error: None,
+            patch: Patch::default(),
+            check: None,
+            time: Duration::ZERO,
+        }
+    }
+
+    /// The result of the check in a few words.
+    pub fn tests(&self) -> String {
+        match (&self.error, &self.check) {
+            (Some(_), _) => "no result".into(),
+            (None, Some(check)) => check.result.clone(),
+            (None, None) if self.patch.files.is_empty() => "no changes".into(),
+            (None, None) => "no check set".into(),
+        }
+    }
+}
+
 impl Task {
     /// Makes the worktree for the agent `name`. The agent does not start yet.
     pub fn prepare(run: &Run, config: &Config, name: &str, prompt: &str) -> Result<Self, String> {
@@ -53,13 +77,7 @@ impl Task {
 
     /// Does the work. It never fails: an error becomes a part of the outcome.
     pub async fn work(mut self, events: Events, stop: Stop) -> Outcome {
-        let mut outcome = Outcome {
-            name: self.name.clone(),
-            error: None,
-            patch: Patch::default(),
-            check: None,
-            time: Duration::ZERO,
-        };
+        let mut outcome = Outcome::new(self.name.clone());
         outcome.error = self.steps(&mut outcome, events, stop).await.err();
         outcome
     }
@@ -123,5 +141,28 @@ impl Task {
             outcome.check = Some(result);
         }
         Ok(())
+    }
+}
+
+/// One agent at work, in its own background task.
+pub struct Racer {
+    pub name: String,
+    work: JoinHandle<Outcome>,
+}
+
+impl Racer {
+    pub fn start(task: Task, events: Events, stop: Stop) -> Self {
+        Self {
+            name: task.name.clone(),
+            work: tokio::spawn(task.work(events, stop)),
+        }
+    }
+
+    /// Waits for the result.
+    pub async fn finish(self) -> Outcome {
+        self.work.await.unwrap_or_else(|error| Outcome {
+            error: Some(format!("internal error: {error}")),
+            ..Outcome::new(self.name)
+        })
     }
 }

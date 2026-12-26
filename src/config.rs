@@ -1,6 +1,7 @@
 //! Reads the settings file `twinpatch.toml`.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ pub struct Project {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Race {
+    agents: Vec<String>,
     /// The time limit for the setup, and also for each agent.
     timeout_minutes: f64,
 }
@@ -51,6 +53,7 @@ impl Default for Project {
 impl Default for Race {
     fn default() -> Self {
         Self {
+            agents: ["claude", "codex"].map(String::from).to_vec(),
             timeout_minutes: 30.0,
         }
     }
@@ -111,12 +114,50 @@ impl Config {
         Ok(config)
     }
 
+    /// The names of the two agents in a race.
+    pub fn racers(&self) -> Result<[&str; 2], String> {
+        match &self.race.agents[..] {
+            [first, second] if first != second => {
+                self.agent(first)?;
+                self.agent(second)?;
+                Ok([first, second])
+            }
+            _ => Err("a race needs two different agents. Change `agents` in [race]".into()),
+        }
+    }
+
     pub fn agent(&self, name: &str) -> Result<&Agent, String> {
         self.agents.get(name).ok_or_else(|| {
             let known: Vec<&str> = self.agents.keys().map(String::as_str).collect();
             format!("unknown agent {name:?}. Known agents: {}", known.join(", "))
         })
     }
+}
+
+/// Makes a new settings file. It never replaces an existing one.
+pub fn create(folder: &Path) -> Result<(), String> {
+    let has = |file: &str| folder.join(file).exists();
+    let commands = if has("package.json") {
+        "setup = \"npm ci\"            # runs once in each worktree\n\
+         check = \"npm test\"          # decides pass or fail"
+    } else if has("Cargo.toml") {
+        "check = \"cargo test\"        # decides pass or fail"
+    } else {
+        "# setup = \"npm ci\"          # runs once in each worktree\n\
+         # check = \"npm test\"        # decides pass or fail"
+    };
+    let text = format!(
+        "# Settings for twinpatch. Never put an API key or token in this file.\n\
+         [project]\n{commands}\ncheck_timeout_minutes = 10\n\n\
+         [race]\nagents = [\"claude\", \"codex\"]\ntimeout_minutes = 30\n\n\
+         [agents.claude]\ncommand = \"{CLAUDE}\"\n\n\
+         [agents.codex]\ncommand = \"{CODEX}\"\n"
+    );
+    let path = folder.join(FILE);
+    // `create_new` fails if the file is already there.
+    let file = std::fs::File::create_new(&path);
+    file.and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|error| format!("cannot make {}: {error}", path.display()))
 }
 
 /// True for names that are safe as a folder name and as a part of a branch name.

@@ -16,7 +16,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 use config::Config;
-use race::Task;
+use race::{Racer, Task};
 use ui::plain::Plain;
 use workspace::{Project, Run};
 
@@ -30,6 +30,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make the settings file twinpatch.toml
+    Init,
+    /// Check git, Node.js and each agent
+    Doctor,
+    /// Give one task to two agents, compare the results and pick one
+    Race { task: String },
+    /// Remove old worktrees and stop lost processes
+    Clean,
     /// Send one prompt to one agent. It works in a temporary copy, so your project does not change
     Ask { agent: String, prompt: String },
     /// Internal: runs a program and stops it when twinpatch stops
@@ -55,6 +63,10 @@ async fn main() -> ExitCode {
             command,
             run: _, // Only visible in the process list, so that a run can be found there.
         } => return process::guard(parent, &folder, &command).await,
+        Command::Init => init(),
+        Command::Doctor => doctor(),
+        Command::Race { task } => race(&task).await,
+        Command::Clean => clean().await,
         Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
     };
     match result {
@@ -84,25 +96,148 @@ async fn ask(name: &str, prompt: &str) -> Result<(), String> {
     if let Some(error) = outcome.error {
         return Err(format!("{}: {error}", outcome.name));
     }
-    if !outcome.patch.files.is_empty() {
-        screen.line(&format!("\n{}", outcome.patch.text));
-    }
-    if let Some(check) = outcome.check {
-        if !check.passed {
-            screen.line(&check.output);
+    screen.details(&outcome);
+    Ok(())
+}
+
+fn init() -> Result<(), String> {
+    let project = Project::find(&current_folder()?)?;
+    config::create(&project.root)?;
+    println!(
+        "Made {}. Check the commands in it, then commit it.",
+        config::FILE
+    );
+    Ok(())
+}
+
+/// Looks for the programs that twinpatch needs. It does not start an agent.
+fn doctor() -> Result<(), String> {
+    let (project, config) = open_project()?;
+    println!("ok       project {}", project.root.display());
+    let mut problems = 0;
+    let mut report = |name: &str, result: Result<String, String>| match result {
+        Ok(text) => println!("ok       {name}: {text}"),
+        Err(text) => {
+            problems += 1;
+            println!("problem  {name}: {text}");
         }
-        screen.line(&format!("check: {}", check.result));
+    };
+    report("git", version("git"));
+    let node = version("node").and_then(|version| {
+        let major = version.trim_start_matches('v').split('.').next();
+        match major.and_then(|major| major.parse::<u32>().ok()) {
+            Some(major) if major >= 22 => Ok(version),
+            _ => Err(format!(
+                "{version} is too old, the Claude adapter needs 22 or later"
+            )),
+        }
+    });
+    report("Node.js", node);
+    for (name, agent) in &config.agents {
+        let found = agent::split_command(&agent.command).and_then(|words| {
+            find_program(&words[0])
+                .map(|_| agent.command.clone())
+                .ok_or_else(|| format!("the program {:?} was not found", words[0]))
+        });
+        report(&format!("agent {name}"), found);
+    }
+    for (name, command) in [
+        ("setup", &config.project.setup),
+        ("check", &config.project.check),
+    ] {
+        println!(
+            "info     {name}: {}",
+            command.as_deref().unwrap_or("not set")
+        );
+    }
+    println!("info     twinpatch cannot see if you are signed in. Use the official commands:");
+    println!("         {}", agent::SIGN_IN_HELP);
+    match problems {
+        0 => Ok(()),
+        _ => Err(format!("{problems} problem(s) found")),
+    }
+}
+
+fn version(program: &str) -> Result<String, String> {
+    let output = std::process::Command::new(program)
+        .arg("--version")
+        .output();
+    let output = output.map_err(|error| format!("cannot run {program}: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Looks for a program in the same way as the system does.
+fn find_program(program: &str) -> Option<PathBuf> {
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    // A program with a "/" is a path. `join` keeps an absolute path as it is.
+    std::env::split_paths(&folders)
+        .map(|folder| folder.join(program))
+        .find(|path| path.is_file())
+}
+
+async fn race(prompt: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    let names = config.racers()?;
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen.line("A race uses about double the credits, because two agents do the same work.");
+    screen.commands(&config, &names)?;
+    let stop = stop_on_signal()?;
+    if !screen.confirm("Start the race?").await {
+        return Ok(());
+    }
+
+    let mut run = Run::create(&project)?;
+    let (sender, events) = mpsc::channel(100);
+    let mut racers = Vec::new();
+    for name in names {
+        racers.push(Task::prepare(&run, &config, name, prompt)?);
+    }
+    let racers: Vec<Racer> = racers
+        .into_iter()
+        .map(|task| Racer::start(task, sender.clone(), stop.clone()))
+        .collect();
+    let finish = async {
+        let mut outcomes = Vec::new();
+        for racer in racers {
+            outcomes.push(racer.finish().await);
+        }
+        outcomes
+    };
+    let outcomes = screen.show(events, finish).await;
+    let result = if *stop.borrow() {
+        Err("stopped".into())
+    } else {
+        tokio::select! {
+            result = screen.choose(&project, &run, &outcomes) => result,
+            () = agent::stopped(stop) => Err("stopped".into()),
+        }
+    };
+    run.remove()?;
+    result
+}
+
+async fn clean() -> Result<(), String> {
+    let report = workspace::clean().await?;
+    if report.is_empty() {
+        println!("There is nothing to clean.");
+    }
+    for line in report {
+        println!("{line}");
     }
     Ok(())
 }
 
 /// Finds the git project of the current folder and reads its settings.
 fn open_project() -> Result<(Project, Config), String> {
-    let folder = std::env::current_dir()
-        .map_err(|error| format!("cannot find the current folder: {error}"))?;
-    let project = Project::find(&folder)?;
+    let project = Project::find(&current_folder()?)?;
     let config = Config::load(&project.root)?;
     Ok((project, config))
+}
+
+fn current_folder() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|error| format!("cannot find the current folder: {error}"))
 }
 
 /// Listens for Ctrl+C, a normal kill and a closed terminal.

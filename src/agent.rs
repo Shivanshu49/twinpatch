@@ -57,6 +57,10 @@ pub struct Job {
 /// Claude calls it "default" and Codex calls it "workspace-write". Both start in another mode.
 const ASKING_MODES: [&str; 2] = ["default", "workspace-write"];
 
+/// twinpatch never opens a login page. It only names the official commands.
+pub const SIGN_IN_HELP: &str = "Claude Code: `claude auth status` and `claude auth login`. \
+                                Codex: `codex login status` and `codex login`.";
+
 /// Starts the agent, sends the prompt and waits until the agent is finished.
 /// When this function returns, the agent process is stopped.
 pub async fn run(job: Job, events: Events, stop: Stop) -> Result<(), String> {
@@ -231,8 +235,8 @@ fn explain(name: &str, error: &Error) -> String {
     let message = clean(&error.to_string());
     if error.code == ErrorCode::AUTH_REQUIRED {
         return format!(
-            "{name} is not signed in ({message}). Sign in with the agent's own official command \
-             (Claude Code: `claude auth login`, Codex: `codex login`), then try again."
+            "{name} is not signed in ({message}). Sign in with the agent's own official command, \
+             then try again.\n{SIGN_IN_HELP}"
         );
     }
     message

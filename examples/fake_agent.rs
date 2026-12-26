@@ -143,6 +143,33 @@ impl Turn {
                 Ok(())
             }
             "signed-out" => Ok(()),
+            "delete" => {
+                std::fs::remove_file(self.state.folder.join(value)).unwrap();
+                Ok(())
+            }
+            "binary" => {
+                std::fs::write(self.state.folder.join(value), [0, 159, 255, 10, 0]).unwrap();
+                Ok(())
+            }
+            "script" => {
+                use std::os::unix::fs::PermissionsExt;
+                let path = self.state.folder.join(value);
+                std::fs::write(&path, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+                Ok(())
+            }
+            // Wait until a second agent is at the same place. This works only if both run.
+            "meet" => {
+                std::fs::write(value, "").unwrap();
+                let place = Path::new(value).parent().unwrap();
+                for _ in 0..200 {
+                    if std::fs::read_dir(place).unwrap().count() >= 2 {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("no other agent came");
+            }
             _ => panic!("unknown action {action}"),
         }
     }

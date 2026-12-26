@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::Event;
+use crate::agent::{Event, clean};
+use crate::config::Config;
+use crate::race::Outcome;
+use crate::workspace::{Project, Run};
 
 #[derive(Default)]
 pub struct Plain {
@@ -53,6 +56,98 @@ impl Plain {
         let line = reader.await.unwrap_or(None);
         self.reader = None;
         line
+    }
+
+    /// Shows what will run. The commands come from a file in the project, so the user must see them.
+    pub fn commands(&mut self, config: &Config, agents: &[&str]) -> Result<(), String> {
+        for name in agents {
+            let command = clean(&config.agent(name)?.command);
+            self.line(&format!("  agent {name}: {command}"));
+        }
+        let project = &config.project;
+        for (name, command) in [("setup", &project.setup), ("check", &project.check)] {
+            let command = clean(command.as_deref().unwrap_or("not set"));
+            self.line(&format!("  {name}: {command}"));
+        }
+        Ok(())
+    }
+
+    /// Shows the results of a race and lets the user pick one.
+    pub async fn choose(
+        &mut self,
+        project: &Project,
+        run: &Run,
+        outcomes: &[Outcome],
+    ) -> Result<(), String> {
+        self.line(&format!("\n{}", table(outcomes)));
+        for outcome in outcomes {
+            if let Some(error) = &outcome.error {
+                self.line(&format!("{} failed: {error}", outcome.name));
+            }
+        }
+        if outcomes.iter().all(|outcome| outcome.error.is_some()) {
+            return Err("no agent finished its work".into());
+        }
+        let numbers = || outcomes.iter().enumerate().map(|(i, o)| (i + 1, &o.name));
+        let show: String = numbers()
+            .map(|(number, name)| format!("[{number}] show {name} diff   "))
+            .collect();
+        let pick: String = numbers()
+            .map(|(number, name)| format!("[{number}] {name}   "))
+            .collect();
+        // Finds the outcome for a typed number.
+        let find = |typed: &str| outcomes.get(typed.parse::<usize>().ok()?.checked_sub(1)?);
+
+        loop {
+            let question = format!("\n{show}[a] apply one   [q] keep none");
+            match self.ask(&question).await.as_deref() {
+                // No input is possible any more, so nothing is applied.
+                None | Some("q") => {
+                    self.line("Nothing was applied.");
+                    return Ok(());
+                }
+                Some("a") => {
+                    let typed = self.ask(&format!("Apply which one? {pick}")).await;
+                    let Some(outcome) = typed.and_then(|typed| find(&typed)) else {
+                        self.line("There is no such result.");
+                        continue;
+                    };
+                    let name = &outcome.name;
+                    if outcome.patch.files.is_empty() {
+                        self.line(&format!("{name} has no changes."));
+                        continue;
+                    }
+                    match project.apply(run, name, &outcome.patch) {
+                        Ok(()) => {
+                            self.line(&format!(
+                                "The changes of {name} are in your project, not committed. \
+                                 Read them with `git diff`."
+                            ));
+                            return Ok(());
+                        }
+                        Err(error) => self.line(&format!("Not applied: {error}")),
+                    }
+                }
+                Some(typed) => match find(typed) {
+                    Some(outcome) => self.details(outcome),
+                    None => self.line("Type a number, a or q."),
+                },
+            }
+        }
+    }
+
+    /// Shows the diff, and the output of a failed check.
+    pub fn details(&mut self, outcome: &Outcome) {
+        if outcome.patch.files.is_empty() {
+            return self.line(&format!("{} changed no files.", outcome.name));
+        }
+        self.line(&format!("\n{}", outcome.patch.text));
+        if let Some(check) = &outcome.check {
+            if !check.passed {
+                self.line(&check.output);
+            }
+            self.line(&format!("check: {}", check.result));
+        }
     }
 
     /// Prints events and answers questions until `work` is finished.
@@ -130,4 +225,27 @@ impl Plain {
             println!();
         }
     }
+}
+
+/// The comparison: one column for each agent.
+fn table(outcomes: &[Outcome]) -> String {
+    let row = |title: &str, cell: &dyn Fn(&Outcome) -> String| {
+        let cells: String = outcomes
+            .iter()
+            .map(|o| format!("{:<20}", cell(o)))
+            .collect();
+        format!("{title:<10}{cells}").trim_end().to_string() + "\n"
+    };
+    row("", &|o| o.name.clone())
+        + &row("Tests", &Outcome::tests)
+        + &row("Time", &|o| duration(o.time))
+        + &row("Files", &|o| o.patch.files.len().to_string())
+        + &row("Lines", &|o| {
+            format!("+{} -{}", o.patch.added, o.patch.removed)
+        })
+}
+
+fn duration(time: Duration) -> String {
+    let seconds = time.as_secs();
+    format!("{}m {:02}s", seconds / 60, seconds % 60)
 }

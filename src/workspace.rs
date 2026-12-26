@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::process;
+
 /// Shows that a folder belongs to twinpatch.
 const MARKER: &str = "run.txt";
 
@@ -24,17 +26,25 @@ pub const GIT_VARIABLES: [&str; 5] = [
 
 /// Runs git and returns its output. An error has the message from git.
 fn git<S: AsRef<OsStr>>(folder: &Path, arguments: &[S]) -> Result<Vec<u8>, String> {
+    output(git_command(folder).args(arguments))
+}
+
+fn git_command(folder: &Path) -> Command {
     let mut command = Command::new("git");
     for variable in GIT_VARIABLES {
         command.env_remove(variable);
     }
-    let output = command
+    command
         .current_dir(folder)
         // Hooks are programs from the project. They must not run for internal work.
         .args(["-c", "core.hooksPath=/dev/null"])
-        .args(arguments)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+fn output(command: &mut Command) -> Result<Vec<u8>, String> {
+    let output = command
         .output()
         .map_err(|error| format!("cannot run git: {error}"))?;
     if output.status.success() {
@@ -74,6 +84,52 @@ impl Project {
             crate::agent::clean(&changes)
         ))
     }
+
+    /// Puts the changes of one agent into the project, without a commit.
+    /// If something does not fit, the project does not change at all.
+    pub fn apply(&self, run: &Run, name: &str, patch: &Patch) -> Result<(), String> {
+        self.check_clean()?;
+        let failed = |error| format!("cannot write the changes to a file: {error}");
+        let file = run.folder.join(format!("{name}.patch"));
+        std::fs::write(&file, &patch.bytes).map_err(failed)?;
+        let file = file.as_os_str();
+        let apply = ["apply", "--3way", "--whitespace=nowarn"].map(OsStr::new);
+
+        // First try it on a copy of the git index, which is git's list of all files.
+        // The user can have made a new commit during the race, so there can be a conflict.
+        let index = run.folder.join("try.index");
+        let on_copy = |arguments: &[&OsStr]| {
+            let mut command = git_command(&self.root);
+            output(command.env("GIT_INDEX_FILE", &index).args(arguments))
+        };
+        on_copy(&["read-tree".as_ref(), "HEAD".as_ref()])?;
+        if let Err(error) = on_copy(&[&apply[..], &["--cached".as_ref(), file]].concat()) {
+            // Keep the changes outside the run folder, because that is deleted at the end.
+            let saved = cache_folder()?.join("saved");
+            make_folder(&saved, true).map_err(failed)?;
+            let saved = saved.join(format!("{}-{name}.patch", run.id));
+            std::fs::write(&saved, &patch.bytes).map_err(failed)?;
+            return Err(format!(
+                "there is a conflict between the changes of {name} and your newer commits. \
+                 Your project was not changed.\n{error}\n\
+                 The changes are saved. To fix the conflict by hand, run:\n  \
+                 git apply --3way {}",
+                saved.display()
+            ));
+        }
+
+        git(&self.root, &[&apply[..], &[file]].concat())?;
+        // `git apply --3way` also stages the changes. This takes them out of the index again.
+        // "-N" keeps new files visible in `git diff`.
+        git(&self.root, &["reset", "-q", "-N"]).map(drop)
+    }
+}
+
+/// Makes a folder that other users of this computer cannot read.
+fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive).mode(0o700).create(folder)
 }
 
 /// One use of twinpatch, with its own folder. The folder is removed at the end.
@@ -90,19 +146,13 @@ impl Run {
         let base = git_line(&project.root, &["rev-parse", "--verify", "HEAD"])
             .map_err(|_| "the project has no commit yet. Make a first commit")?;
         let cache = cache_folder()?;
-        let make = |folder: &Path, recursive: bool| {
-            use std::os::unix::fs::DirBuilderExt;
-            // 0o700: other users of this computer cannot read the code.
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(recursive).mode(0o700).create(folder)
-        };
         let fail = |error| format!("cannot make a folder in {}: {error}", cache.display());
-        make(&cache, true).map_err(fail)?;
+        make_folder(&cache, true).map_err(fail)?;
         // Usually the first ID is free. If not, the clock gives a different one next time.
         for _ in 0..20 {
             let id = new_id();
             let folder = cache.join(&id);
-            match make(&folder, false) {
+            match make_folder(&folder, false) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(fail(error)),
@@ -196,6 +246,7 @@ impl Worktree {
             self.git(&[&fixed, extra, &[self.start.as_str()]].concat())
         };
         let mut patch = Patch {
+            bytes: diff(&["--binary", "--full-index"])?,
             text: crate::agent::clean(&String::from_utf8_lossy(&diff(&[])?)),
             ..Patch::default()
         };
@@ -226,7 +277,9 @@ impl Worktree {
 /// The changes of one agent.
 #[derive(Default)]
 pub struct Patch {
-    /// The diff for people, without control codes and without the content of binary files.
+    /// Exactly what git needs to apply the changes.
+    pub bytes: Vec<u8>,
+    /// The same for people, without control codes and without the content of binary files.
     pub text: String,
     pub files: Vec<String>,
     pub added: u64,
@@ -244,8 +297,47 @@ fn cache_folder() -> Result<PathBuf, String> {
         .ok_or_else(|| "the variable HOME is not set".into())
 }
 
-/// Deletes the folder of a run, but only if twinpatch really made it.
-fn delete_run(folder: &Path) -> Result<(), String> {
+/// Removes the runs that are left after a crash, and stops their processes.
+/// Returns one line of text for each run.
+pub async fn clean() -> Result<Vec<String>, String> {
+    let cache = cache_folder()?;
+    let entries = match std::fs::read_dir(&cache) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot read {}: {error}", cache.display())),
+    };
+    let mut report = Vec::new();
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if !is_id(&id) {
+            continue;
+        }
+        let marker = std::fs::read_to_string(entry.path().join(MARKER)).unwrap_or_default();
+        let owner = marker.lines().next().and_then(|line| line.parse().ok());
+        if let Some(owner) = owner
+            && process::is_twinpatch(owner).await?
+        {
+            report.push(format!("{id}: still in use, so it stays"));
+            continue;
+        }
+        report.push(match delete_lost(&id, &entry.path()).await {
+            Ok(()) => format!("{id}: removed"),
+            Err(error) => format!("{id}: {error}"),
+        });
+    }
+    Ok(report)
+}
+
+async fn delete_lost(id: &str, folder: &Path) -> Result<(), String> {
+    check_run_folder(folder)?;
+    process::stop_run(id).await?;
+    delete_run(folder)
+}
+
+/// Checks that twinpatch made this folder. Returns its real path.
+fn check_run_folder(folder: &Path) -> Result<PathBuf, String> {
     let refuse = |why: &str| format!("{} was not deleted: {why}", folder.display());
     let real = |path: &Path| {
         path.canonicalize()
@@ -257,11 +349,20 @@ fn delete_run(folder: &Path) -> Result<(), String> {
     if folder.parent() != Some(&cache) || !is_id(name) {
         return Err(refuse("it is not a run folder"));
     }
-    let marker = std::fs::read_to_string(folder.join(MARKER))
-        .map_err(|_| refuse("it has no file run.txt from twinpatch"))?;
+    if !folder.join(MARKER).is_file() {
+        return Err(refuse("it has no file run.txt from twinpatch"));
+    }
+    Ok(folder)
+}
+
+/// Deletes the folder of a run, but only if twinpatch really made it.
+fn delete_run(folder: &Path) -> Result<(), String> {
+    let folder = check_run_folder(folder)?;
+    let name = folder.file_name().and_then(OsStr::to_str).unwrap_or("");
+    let failed = |error: std::io::Error| format!("cannot delete {}: {error}", folder.display());
+    let marker = std::fs::read_to_string(folder.join(MARKER)).map_err(failed)?;
     let project = PathBuf::from(marker.lines().nth(1).unwrap_or(""));
 
-    let failed = |error: std::io::Error| refuse(&error.to_string());
     let has_project = Project::find(&project).is_ok();
     for entry in std::fs::read_dir(&folder).map_err(failed)? {
         let entry = entry.map_err(failed)?;

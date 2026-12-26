@@ -2,16 +2,7 @@
 #![allow(clippy::unwrap_used)]
 mod common;
 
-use common::{Project, finish, is_running, read_pids, send_signal, wait_until};
-
-/// Nothing of a run is left: no folder, no worktree, no branch, and a clean project.
-fn assert_clean(project: &Project) {
-    assert_eq!(project.git(&["status", "--porcelain"]), "");
-    assert_eq!(project.git(&["worktree", "list"]).lines().count(), 1);
-    assert_eq!(project.git(&["branch", "--list", "twinpatch/*"]), "");
-    let runs = std::fs::read_dir(project.cache().join("twinpatch"));
-    assert_eq!(runs.map_or(0, |runs| runs.count()), 0);
-}
+use common::{Project, assert_clean, finish, is_running, read_pids, send_signal, wait_until};
 
 #[test]
 fn agent_changes_only_its_worktree() {

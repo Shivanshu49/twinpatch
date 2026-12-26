@@ -92,3 +92,32 @@ pub async fn signal_group(signal: &str, group: u32) {
         .status()
         .await;
 }
+
+/// Runs `ps` and returns its output.
+async fn ps(arguments: &[&str]) -> Result<String, String> {
+    // "-ww" means that long lines are not cut.
+    let output = Command::new("ps").arg("-ww").args(arguments).output().await;
+    let output = output.map_err(|error| format!("cannot run ps: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// True if this process number belongs to a running twinpatch.
+pub async fn is_twinpatch(process: u32) -> Result<bool, String> {
+    let command = ps(&["-o", "args=", "-p", &process.to_string()]).await?;
+    Ok(command.contains("twinpatch"))
+}
+
+/// Stops everything that belongs to a run and is still open.
+pub async fn stop_run(id: &str) -> Result<(), String> {
+    for line in ps(&["-A", "-o", "pgid=,args="]).await?.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // This is how `guarded` starts a guard.
+        let is_guard = words
+            .windows(5)
+            .any(|part| matches!(part, ["guard", "--parent", _, "--run", run] if *run == id));
+        if let (true, Some(Ok(group))) = (is_guard, words.first().map(|word| word.parse())) {
+            signal_group("KILL", group).await;
+        }
+    }
+    Ok(())
+}
