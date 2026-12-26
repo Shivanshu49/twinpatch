@@ -5,7 +5,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | Step | Status |
 |---|---|
 | 2. Talk to one agent | Done with the fake agent. The check with real Claude Code is open |
-| 3. Worktree, diff, check | Not started |
+| 3. Worktree, diff, check | Done |
 | 4. Race (v0.1) | Not started |
 | 5. Terminal screen (v0.2) | Not started |
 | 6. History and cost (v0.3) | Not started |
@@ -21,7 +21,18 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **A "guard" process starts every agent** (`src/process.rs`). It stops the agent even if twinpatch is killed hard. It also lets each agent start inside its own folder.
 - **No `serde_json` dependency.** PLAN.md does not list it, and AGENTS.md says to ask first. JSON uses the value type that the ACP crate already makes public.
 
+### Step 3
+
+- **`ask` works in a temporary worktree.** The roadmap names no command for this step, and this keeps `ask` safe. It shows the diff and the check result, and changes nothing in your project. So `ask` also needs a git project without uncommitted changes.
+- **The diff starts after the setup command.** Files that the setup makes are not part of the agent's work.
+- **The setup command uses `timeout_minutes` as its limit**, because USAGE.md has no own setting for it.
+- **The check does not run if the agent changed nothing.**
+- **Timeouts can be fractions**, for example `0.5`. The tests use this to be fast.
+- **git hooks do not run** for the internal git commands of twinpatch.
+
 ## Open problems
+
+- **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race` and `team` show the commands before they start. `ask` does not.
 
 - The user's own Claude or Codex settings can contain "allow" rules. Then the agent does not ask, and twinpatch cannot see that.
 - A program that moves itself out of its process group can stay open after a stop.

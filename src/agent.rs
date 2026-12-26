@@ -22,6 +22,8 @@ use crate::process;
 /// What an agent tells the rest of the program.
 #[derive(Debug)]
 pub enum Event {
+    /// The work reaches a new stage: "setup", "working" or "check".
+    Stage(String),
     /// A part of the answer.
     Text(String),
     /// The agent starts to use a tool, for example "Edit main.rs".
@@ -96,7 +98,7 @@ pub async fn run(job: Job, events: Events, stop: Stop) -> Result<(), String> {
                 result = talk(&connection, &job, &events) => result,
                 () = stopped(stop) => Ok(Err("stopped".into())),
                 () = tokio::time::sleep(limit) => Ok(Err(format!(
-                    "not finished after {} minutes, so it was stopped", limit.as_secs() / 60
+                    "not finished after {:.1} minutes, so it was stopped", limit.as_secs_f64() / 60.0
                 ))),
             }
         })

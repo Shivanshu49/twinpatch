@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::workspace::GIT_VARIABLES;
+
 /// Builds the guard command: the program to start, and its list of arguments.
 pub fn guarded(
     run: &str,
@@ -43,11 +45,11 @@ pub async fn guard(parent: u32, folder: &Path, command: &[String]) -> ExitCode {
     // Listening for TERM means that the guard does not die from it. The program gets the same
     // signal and can end in its own way, and then the guard ends too.
     let _term = signal(SignalKind::terminate());
-    let child = Command::new(program)
-        .args(arguments)
-        .current_dir(folder)
-        .spawn();
-    let mut child = match child {
+    let mut start = Command::new(program);
+    for variable in GIT_VARIABLES {
+        start.env_remove(variable);
+    }
+    let mut child = match start.args(arguments).current_dir(folder).spawn() {
         Ok(child) => child,
         Err(error) => {
             eprintln!("cannot start {program}: {error}");
@@ -74,15 +76,16 @@ pub async fn guard(parent: u32, folder: &Path, command: &[String]) -> ExitCode {
 async fn stop_if_alone(parent: u32) {
     // When a parent process dies, its children get a different parent.
     if std::os::unix::process::parent_id() != parent {
-        kill_group(std::process::id()).await;
+        signal_group("KILL", std::process::id()).await;
     }
 }
 
-/// Stops a process group immediately. If it is already gone, nothing happens.
-pub async fn kill_group(group: u32) {
+/// Sends a signal to a process group: "TERM" asks it to stop, "KILL" stops it at once.
+/// If the group is already gone, nothing happens.
+pub async fn signal_group(signal: &str, group: u32) {
     // The "-" before the number means "the whole group".
     let _ = Command::new("kill")
-        .args(["-s", "KILL", "--", &format!("-{group}")])
+        .args(["-s", signal, "--", &format!("-{group}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

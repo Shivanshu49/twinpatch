@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -15,7 +16,56 @@ const CODEX: &str = "npx --yes @agentclientprotocol/codex-acp@2.18.0";
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub project: Project,
+    pub race: Race,
     pub agents: BTreeMap<String, Agent>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Project {
+    /// Runs once in each new worktree, for example "npm ci".
+    pub setup: Option<String>,
+    /// Decides pass or fail, for example "npm test".
+    pub check: Option<String>,
+    check_timeout_minutes: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Race {
+    /// The time limit for the setup, and also for each agent.
+    timeout_minutes: f64,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            setup: None,
+            check: None,
+            check_timeout_minutes: 10.0,
+        }
+    }
+}
+
+impl Default for Race {
+    fn default() -> Self {
+        Self {
+            timeout_minutes: 30.0,
+        }
+    }
+}
+
+impl Project {
+    pub fn check_limit(&self) -> Duration {
+        Duration::from_secs_f64(self.check_timeout_minutes * 60.0)
+    }
+}
+
+impl Race {
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout_minutes * 60.0)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +98,15 @@ impl Config {
             return Err(format!(
                 "agent name {name:?} is not allowed. Use letters, numbers, - and _"
             ));
+        }
+        for minutes in [
+            config.project.check_timeout_minutes,
+            config.race.timeout_minutes,
+        ] {
+            // One day is the maximum. This also refuses "nan" and negative numbers.
+            if !(minutes > 0.0 && minutes <= 1440.0) {
+                return Err("a timeout must be more than 0 and at most 1440 minutes".into());
+            }
         }
         Ok(config)
     }
@@ -85,6 +144,9 @@ mod tests {
     fn rejects_mistakes() {
         assert!(Config::parse("[agent.claude]\ncommand = \"x\"").is_err());
         assert!(Config::parse("[agents.\"../x\"]\ncommand = \"x\"").is_err());
+        for minutes in ["0", "-1", "nan", "inf", "2000"] {
+            assert!(Config::parse(&format!("[race]\ntimeout_minutes = {minutes}")).is_err());
+        }
         assert!(Config::parse("[agents.\"-x\"]\ncommand = \"x\"").is_err());
     }
 }

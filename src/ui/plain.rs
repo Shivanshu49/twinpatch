@@ -88,6 +88,7 @@ impl Plain {
 
     async fn event(&mut self, name: &str, event: Event) {
         match event {
+            Event::Stage(stage) => self.line(&format!("[{name}] * {stage}")),
             Event::Text(text) => self.text(name, &text),
             Event::Tool(title) => self.line(&format!("[{name}] > {title}")),
             Event::Warning(text) => self.line(&format!("[{name}] warning: {text}")),
