@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, InitializeRequest, InitializeResponse, NewSessionRequest,
+    ContentBlock, ContentChunk, Cost, InitializeRequest, InitializeResponse, NewSessionRequest,
     NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionMode, SessionModeState,
     SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    TextContent, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Error, Result, Stdio};
 
@@ -143,6 +143,13 @@ impl Turn {
                 Ok(())
             }
             "signed-out" => Ok(()),
+            "cost" => {
+                let cost = Cost::new(value.parse::<f64>().unwrap(), "USD");
+                self.connection.send_notification(SessionNotification::new(
+                    self.session.clone(),
+                    SessionUpdate::UsageUpdate(UsageUpdate::new(1000, 200_000).cost(cost)),
+                ))
+            }
             "delete" => {
                 std::fs::remove_file(self.state.folder.join(value)).unwrap();
                 Ok(())

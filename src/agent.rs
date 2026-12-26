@@ -4,17 +4,22 @@
 //! Everything that an agent sends is untrusted, so this file cleans it before other files see it.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionId, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionModeRequest, StopReason, TextContent,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, Error, ErrorCode};
+use agent_client_protocol::v1::{ConnectionTo, schema};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Agent, Client, Error, ErrorCode, UntypedMessage,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::process;
@@ -35,6 +40,35 @@ pub enum Event {
         text: String,
         answer: oneshot::Sender<bool>,
     },
+}
+
+/// The total cost of a session, as the agent reported it. twinpatch never calculates a cost.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Cost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+impl Cost {
+    pub fn new(amount: f64, currency: &str) -> Self {
+        let currency = currency.into();
+        Self { amount, currency }
+    }
+}
+
+impl std::fmt::Display for Cost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // Very small amounts need more digits, or they would look like zero.
+        let digits = if self.amount > 0.0 && self.amount < 0.01 {
+            4
+        } else {
+            2
+        };
+        match self.currency.as_str() {
+            "USD" => write!(formatter, "${:.digits$}", self.amount),
+            currency => write!(formatter, "{:.digits$} {currency}", self.amount),
+        }
+    }
 }
 
 /// Events together with the name of the agent that they come from.
@@ -63,7 +97,13 @@ pub const SIGN_IN_HELP: &str = "Claude Code: `claude auth status` and `claude au
 
 /// Starts the agent, sends the prompt and waits until the agent is finished.
 /// When this function returns, the agent process is stopped.
-pub async fn run(job: Job, events: Events, stop: Stop) -> Result<(), String> {
+/// `cost` gets the last cost that the agent reported, also if the agent fails later.
+pub async fn run(
+    job: Job,
+    events: Events,
+    stop: Stop,
+    cost: &mut Option<Cost>,
+) -> Result<(), String> {
     let command = split_command(&job.command)?;
     let (program, arguments) = process::guarded(&job.run, &job.folder, &command)?;
     let agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
@@ -72,10 +112,19 @@ pub async fn run(job: Job, events: Events, stop: Stop) -> Result<(), String> {
     let (for_updates, for_questions) = (events.clone(), events.clone());
     let (updates_name, questions_name) = (name.clone(), name.clone());
 
+    let reported = Arc::new(Mutex::new(None));
+    let for_cost = reported.clone();
+
     let result = Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
+                if let SessionUpdate::UsageUpdate(usage) = &notification.update
+                    && let Some(cost) = usage.cost.as_ref().and_then(check_cost)
+                    && let Ok(mut reported) = for_cost.lock()
+                {
+                    *reported = Some(cost);
+                }
                 if let Some(event) = translate(notification.update) {
                     // An error means that nobody listens any more. Then the event is not needed.
                     let _ = for_updates.send((updates_name.clone(), event)).await;
@@ -108,6 +157,7 @@ pub async fn run(job: Job, events: Events, stop: Stop) -> Result<(), String> {
         })
         .await;
 
+    *cost = reported.lock().map_or(None, |mut reported| reported.take());
     match result {
         Ok(result) => result,
         Err(error) => Err(explain(&name, &error)),
@@ -200,6 +250,13 @@ fn translate(update: SessionUpdate) -> Option<Event> {
     }
 }
 
+/// Accepts only a cost that makes sense, because it comes from outside.
+fn check_cost(cost: &schema::Cost) -> Option<Cost> {
+    let currency = one_line(&cost.currency);
+    let good = cost.amount.is_finite() && cost.amount >= 0.0 && currency.len() <= 8;
+    good.then(|| Cost::new(cost.amount, &currency))
+}
+
 /// The question for the user. It shows everything, because the user decides from this text.
 fn question_text(request: &RequestPermissionRequest) -> String {
     let fields = &request.tool_call.fields;
@@ -256,6 +313,25 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok([&[program], config.arguments()].concat())
 }
 
+/// Turns a value into one line of JSON.
+///
+/// The ACP crate already contains a JSON library and makes its value type public. Using that
+/// type here saves a direct dependency.
+pub fn to_json(value: &impl Serialize) -> Result<String, String> {
+    let message = UntypedMessage::new("json", value).map_err(|error| error.to_string())?;
+    Ok(message.params.to_string())
+}
+
+/// Reads JSON. The error says what is wrong.
+pub fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    // The type of `params` is the JSON type, so `parse` knows what to make.
+    let mut message = UntypedMessage::new("json", ()).map_err(|error| error.to_string())?;
+    message.params = text
+        .parse()
+        .map_err(|error| format!("this is not JSON: {error}"))?;
+    T::deserialize(message.params).map_err(|error| error.to_string())
+}
+
 /// Removes terminal control codes, so that untrusted text cannot change the terminal.
 /// It also removes the codes that make text appear in a different order than it really is.
 pub fn clean(text: &str) -> String {
@@ -279,6 +355,16 @@ mod tests {
             clean("a\u{1b}[31mb\r\n\tc\u{9b}d\u{202e}e"),
             "a[31mb\n\tcde"
         );
+    }
+
+    #[test]
+    fn json_goes_out_and_in() {
+        let cost = Cost::new(0.5, "USD");
+        let text = to_json(&cost).unwrap();
+        assert_eq!(text, r#"{"amount":0.5,"currency":"USD"}"#);
+        assert_eq!(from_json::<Cost>(&text).unwrap(), cost);
+        assert!(from_json::<Cost>("{").is_err());
+        assert!(from_json::<Cost>("{}").unwrap_err().contains("amount"));
     }
 
     #[test]

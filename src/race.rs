@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::agent::{self, Event, Events, Stop};
+use crate::agent::{self, Cost, Event, Events, Stop};
 use crate::check::{self, Check};
 use crate::config::Config;
 use crate::ui::duration;
@@ -36,6 +36,8 @@ pub struct Outcome {
     pub check: Option<Check>,
     /// The working time of the agent, without setup and check.
     pub time: Duration,
+    /// `None` if the agent did not report a cost.
+    pub cost: Option<Cost>,
 }
 
 impl Outcome {
@@ -46,17 +48,24 @@ impl Outcome {
             patch: Patch::default(),
             check: None,
             time: Duration::ZERO,
+            cost: None,
         }
     }
 
     /// The rows of the comparison: a title and a value.
-    pub fn rows(&self) -> [(&'static str, String); 4] {
+    pub fn rows(&self) -> [(&'static str, String); 5] {
         let patch = &self.patch;
         [
             ("Tests", self.tests()),
             ("Time", duration(self.time)),
             ("Files", patch.files.len().to_string()),
             ("Lines", format!("+{} -{}", patch.added, patch.removed)),
+            (
+                "Cost",
+                self.cost
+                    .as_ref()
+                    .map_or("not reported".into(), Cost::to_string),
+            ),
         ]
     }
 
@@ -134,7 +143,7 @@ impl Task {
             limit: self.limit,
         };
         let start = Instant::now();
-        let result = agent::run(job, events.clone(), stop.clone()).await;
+        let result = agent::run(job, events.clone(), stop.clone(), &mut outcome.cost).await;
         outcome.time = start.elapsed();
         result?;
         outcome.patch = self.worktree.diff()?;

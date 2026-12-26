@@ -5,6 +5,7 @@ mod check;
 mod config;
 mod process;
 mod race;
+mod store;
 mod ui;
 mod workspace;
 
@@ -44,6 +45,12 @@ enum Command {
         #[arg(long)]
         plain: bool,
     },
+    /// Show how often each agent won
+    Stats {
+        /// Count only the races of the current project
+        #[arg(long)]
+        project: bool,
+    },
     /// Remove old worktrees and stop lost processes
     Clean,
     /// Send one prompt to one agent. It works in a temporary copy, so your project does not change
@@ -74,6 +81,7 @@ async fn main() -> ExitCode {
         Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Race { task, plain } => race(&task, plain).await,
+        Command::Stats { project } => stats(project),
         Command::Clean => clean().await,
         Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
     };
@@ -228,12 +236,16 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
         }
         screen.line(&ui::table(&outcomes));
         end.map(|end| match end {
-            End::Applied(name) => screen.applied(&name),
+            End::Applied(name) => {
+                screen.applied(&name);
+                Some(name)
+            }
             End::Quit(error) => {
                 if let Some(error) = error {
                     screen.line(&error);
                 }
                 screen.line("Nothing was applied.");
+                None
             }
         })
     } else {
@@ -252,8 +264,30 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
             }
         }
     };
+    // The history is less important than the result, so an error here is only a warning.
+    if let Ok(winner) = &result
+        && outcomes.iter().any(|outcome| outcome.error.is_none())
+        && let Err(error) = store::save(
+            &config.history,
+            &run.id,
+            &project.root,
+            prompt,
+            &outcomes,
+            winner.as_deref(),
+        )
+    {
+        eprintln!("warning: {error}");
+    }
     run.remove()?;
-    result
+    result.map(drop)
+}
+
+fn stats(only_this_project: bool) -> Result<(), String> {
+    if !only_this_project {
+        return store::stats(None);
+    }
+    let project = Project::find(&current_folder()?)?;
+    store::stats(Some(&project.root))
 }
 
 /// Asks before twinpatch uses credits. Ctrl+C works here too.

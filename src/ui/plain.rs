@@ -73,12 +73,13 @@ impl Plain {
     }
 
     /// Shows the results of a race and lets the user pick one.
+    /// Returns the name of the agent whose result was applied.
     pub async fn choose(
         &mut self,
         project: &Project,
         run: &Run,
         outcomes: &[Outcome],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         self.line(&format!("\n{}", super::table(outcomes)));
         for outcome in outcomes {
             if let Some(error) = &outcome.error {
@@ -104,7 +105,7 @@ impl Plain {
                 // No input is possible any more, so nothing is applied.
                 None | Some("q") => {
                     self.line("Nothing was applied.");
-                    return Ok(());
+                    return Ok(None);
                 }
                 Some("a") => {
                     let typed = self.ask(&format!("Apply which one? {pick}")).await;
@@ -120,7 +121,7 @@ impl Plain {
                     match project.apply(run, name, &outcome.patch) {
                         Ok(()) => {
                             self.applied(name);
-                            return Ok(());
+                            return Ok(Some(name.clone()));
                         }
                         Err(error) => self.line(&format!("Not applied: {error}")),
                     }

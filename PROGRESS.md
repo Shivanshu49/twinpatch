@@ -8,7 +8,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 3. Worktree, diff, check | Done |
 | 4. Race (v0.1) | Done with the fake agent. Three real tasks are open |
 | 5. Terminal screen (v0.2) | Done with the fake agent |
-| 6. History and cost (v0.3) | Not started |
+| 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
 | 7. Team mode (v0.4) | Not started |
 
 ## Decisions
@@ -49,6 +49,15 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **`a` works only when no agent is working any more.** Wait for the other agent, or stop it with `x`.
 - **`y` works only after the end of the question was visible.** A long command cannot hide its last part.
 - **The unit tests draw to a test terminal of 80x24.** A script also drove the real program in a pseudo terminal: apply, question, stop, quit, Ctrl+C, kill and a forced crash. The terminal was normal again each time. This script is not in the repository, because it needs Python.
+
+### Step 6
+
+- **The history is in `~/.local/share/twinpatch/history.jsonl`.** Only your user can read it. It has names, numbers and the folder of the project, but no prompt and no code.
+- **Two new settings, both off:** `save_prompt` and `save_code` in `[history]`.
+- **A race is saved if at least one agent finished,** also if you keep none. A race that you stop with Ctrl+C is not saved.
+- **The win rate is wins divided by all races of the agent,** including races where you kept none.
+- **The cost is the last total that the agent reported.** A total over many races says how many of them had a cost.
+- **PLAN.md section 11 wants to know if you chose a different agent than you expected.** No step asks for this, so twinpatch does not record it. Write it down yourself during the 20 tasks.
 
 ## Open problems
 

@@ -126,7 +126,7 @@ impl Project {
 }
 
 /// Makes a folder that other users of this computer cannot read.
-fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
+pub fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(recursive).mode(0o700).create(folder)
@@ -287,13 +287,19 @@ pub struct Patch {
 }
 
 fn cache_folder() -> Result<PathBuf, String> {
+    user_folder("XDG_CACHE_HOME", ".cache")
+}
+
+/// The folder for the files of twinpatch: in the folder that `variable` names, or in the home
+/// folder under `usual`.
+pub fn user_folder(variable: &str, usual: &str) -> Result<PathBuf, String> {
     let folder = |name: &str| {
         let path = PathBuf::from(std::env::var_os(name)?);
         path.is_absolute().then_some(path)
     };
-    folder("XDG_CACHE_HOME")
-        .or_else(|| Some(folder("HOME")?.join(".cache")))
-        .map(|cache| cache.join("twinpatch"))
+    folder(variable)
+        .or_else(|| Some(folder("HOME")?.join(usual)))
+        .map(|folder| folder.join("twinpatch"))
         .ok_or_else(|| "the variable HOME is not set".into())
 }
 

@@ -19,6 +19,7 @@ const CODEX: &str = "npx --yes @agentclientprotocol/codex-acp@2.18.0";
 pub struct Config {
     pub project: Project,
     pub race: Race,
+    pub history: History,
     pub agents: BTreeMap<String, Agent>,
 }
 
@@ -38,6 +39,14 @@ pub struct Race {
     agents: Vec<String>,
     /// The time limit for the setup, and also for each agent.
     timeout_minutes: f64,
+}
+
+/// What the history contains. Without these settings, it has only names and numbers.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct History {
+    pub save_prompt: bool,
+    pub save_code: bool,
 }
 
 impl Default for Project {
