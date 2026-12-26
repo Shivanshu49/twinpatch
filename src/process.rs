@@ -1,0 +1,91 @@
+//! Starts other programs so that none of them stays open after twinpatch stops.
+//!
+//! twinpatch does not start an agent directly. It starts itself again as a small "guard":
+//!
+//!   twinpatch guard --parent <twinpatch> --run <run ID> --folder <folder> -- <program> <arguments>
+//!
+//! The guard and everything it starts are one "process group", which can be stopped together.
+//! The guard also watches twinpatch. If twinpatch crashes, the guard stops the whole group.
+
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
+use std::time::Duration;
+
+use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal};
+
+/// Builds the guard command: the program to start, and its list of arguments.
+pub fn guarded(
+    run: &str,
+    folder: &Path,
+    command: &[String],
+) -> Result<(PathBuf, Vec<String>), String> {
+    let program = std::env::current_exe()
+        .map_err(|error| format!("cannot find the twinpatch program: {error}"))?;
+    let folder = folder
+        .to_str()
+        .ok_or("the folder name is not valid text (UTF-8)")?;
+    let parent = std::process::id().to_string();
+    let mut arguments: Vec<String> = [
+        "guard", "--parent", &parent, "--run", run, "--folder", folder, "--",
+    ]
+    .map(String::from)
+    .to_vec();
+    arguments.extend_from_slice(command);
+    Ok((program, arguments))
+}
+
+/// The guard itself. It runs `command` in `folder` and ends with the same exit code.
+pub async fn guard(parent: u32, folder: &Path, command: &[String]) -> ExitCode {
+    let Some((program, arguments)) = command.split_first() else {
+        return ExitCode::from(127);
+    };
+    // Listening for TERM means that the guard does not die from it. The program gets the same
+    // signal and can end in its own way, and then the guard ends too.
+    let _term = signal(SignalKind::terminate());
+    let child = Command::new(program)
+        .args(arguments)
+        .current_dir(folder)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("cannot start {program}: {error}");
+            return ExitCode::from(127);
+        }
+    };
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                // The program ended, but something that it started can still be open.
+                // Normally twinpatch stops that. Without twinpatch, the guard has to do it.
+                stop_if_alone(parent).await;
+                let code = status.ok().and_then(|status| status.code());
+                return ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1));
+            }
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                stop_if_alone(parent).await;
+            }
+        }
+    }
+}
+
+/// Stops the guard and its whole group if twinpatch does not run any more.
+async fn stop_if_alone(parent: u32) {
+    // When a parent process dies, its children get a different parent.
+    if std::os::unix::process::parent_id() != parent {
+        kill_group(std::process::id()).await;
+    }
+}
+
+/// Stops a process group immediately. If it is already gone, nothing happens.
+pub async fn kill_group(group: u32) {
+    // The "-" before the number means "the whole group".
+    let _ = Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{group}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}

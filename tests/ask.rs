@@ -1,0 +1,121 @@
+//! Tests for `twinpatch ask`, with the fake agent.
+#![allow(clippy::unwrap_used)]
+mod common;
+
+use std::time::Duration;
+
+use common::{Project, finish, is_running, read_pids, send_signal, wait_until};
+
+#[test]
+fn prints_the_answer() {
+    let project = Project::with_agents(&[("fake", &[])], "");
+    let run = project.run(&["ask", "fake", "What is 2+2?"], "");
+    assert!(run.ok, "{run:?}");
+    assert!(run.out.contains("What is 2+2?"), "{run:?}");
+}
+
+#[test]
+fn permission_is_given_only_for_y() {
+    let project = Project::with_agents(&[("fake", &["ask:new.txt=x"])], "");
+    // The last input is empty: the user closed the input.
+    for (input, answer) in [
+        ("y\n", "answer=once"),
+        ("n\n", "answer=no"),
+        ("\n", "answer=no"),
+        ("yes please\n", "answer=no"),
+        ("", "answer=no"),
+    ] {
+        let run = project.run(&["ask", "fake", "go"], input);
+        assert!(run.out.contains(answer), "input {input:?}: {run:?}");
+        assert!(run.out.contains("Write"), "shows the question: {run:?}");
+    }
+}
+
+#[test]
+fn switches_the_agent_to_a_mode_that_asks() {
+    let project = Project::with_agents(&[("fake", &["mode"])], "");
+    let run = project.run(&["ask", "fake", "go"], "");
+    assert!(run.out.contains("mode=default"), "{run:?}");
+}
+
+#[test]
+fn removes_terminal_control_codes() {
+    let project = Project::with_agents(&[("fake", &["control", "ask:a.txt=1"])], "");
+    let run = project.run(&["ask", "fake", "go"], "n\n");
+    assert!(run.out.contains("red"), "{run:?}");
+    for bad in ['\u{1b}', '\u{7}', '\u{202e}'] {
+        assert!(!run.out.contains(bad), "{run:?}");
+    }
+}
+
+#[test]
+fn unknown_agent_is_a_clear_error() {
+    let project = Project::with_agents(&[("fake", &[])], "");
+    let run = project.run(&["ask", "nobody", "go"], "");
+    assert!(!run.ok);
+    assert!(
+        run.err.contains("nobody") && run.err.contains("fake"),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn signed_out_agent_shows_what_to_do() {
+    let project = Project::with_agents(&[("fake", &["signed-out"])], "");
+    let run = project.run(&["ask", "fake", "go"], "");
+    assert!(!run.ok);
+    assert!(run.err.contains("not signed in"), "{run:?}");
+}
+
+#[test]
+fn missing_program_and_crash_are_clear_errors() {
+    let project = Project::with_agents(&[("fake", &["crash"])], "");
+    let run = project.run(&["ask", "fake", "go"], "");
+    assert!(!run.ok);
+    assert!(run.err.contains("fake"), "{run:?}");
+
+    project.write(
+        "twinpatch.toml",
+        "[agents.gone]\ncommand = \"no-such-program-here\"\n",
+    );
+    project.commit();
+    let run = project.run(&["ask", "gone", "go"], "");
+    assert!(!run.ok);
+    assert!(run.err.contains("no-such-program-here"), "{run:?}");
+}
+
+#[test]
+fn ctrl_c_leaves_no_process() {
+    let project = Project::with_agents(&[("fake", &["hang"])], "");
+    // INT is Ctrl+C, TERM is a normal kill, HUP is a closed terminal.
+    for signal in ["INT", "TERM", "HUP"] {
+        let mut child = project.start(&["ask", "fake", "go"]);
+        let pids = read_pids(&mut child);
+        assert_eq!(pids.len(), 2);
+        assert!(pids.iter().all(|pid| is_running(pid)));
+        // After this time the fake agent is blocked and ignores that its input closes.
+        std::thread::sleep(Duration::from_millis(400));
+        send_signal(signal, child.id());
+        assert!(!finish(child).ok);
+        for pid in &pids {
+            wait_until("agent process ends", || !is_running(pid));
+        }
+    }
+}
+
+#[test]
+fn a_killed_twinpatch_leaves_no_process() {
+    let project = Project::with_agents(&[("fake", &["hang"])], "");
+    // Without a wait, the agent ends by itself but its child stays. With it, the agent is blocked.
+    for wait in [0, 400] {
+        let mut child = project.start(&["ask", "fake", "go"]);
+        let pids = read_pids(&mut child);
+        std::thread::sleep(Duration::from_millis(wait));
+        // KILL cannot be caught, so twinpatch itself cannot clean up here.
+        send_signal("KILL", child.id());
+        child.wait().unwrap();
+        for pid in &pids {
+            wait_until("agent process ends", || !is_running(pid));
+        }
+    }
+}

@@ -78,9 +78,11 @@ src/
   check.rs       runs your check command with a time limit
   race.rs        runs the full race
   store.rs       saves history
-  ui/            terminal screens (from v0.2)
+  process.rs     starts programs so that none stays open after a crash
+  ui/            plain text output, and terminal screens (from v0.2)
+examples/
+  fake_agent.rs  test agent that speaks ACP (Cargo runs every file in tests/ as a test)
 tests/
-  fake_agent.rs  test agent that speaks ACP
   race.rs        full test with two fake agents
 ```
 
