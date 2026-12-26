@@ -9,7 +9,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 4. Race (v0.1) | Done with the fake agent. Three real tasks are open |
 | 5. Terminal screen (v0.2) | Done with the fake agent |
 | 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
-| 7. Team mode (v0.4) | Not started |
+| 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
 
 ## Decisions
 
@@ -59,7 +59,25 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **The cost is the last total that the agent reported.** A total over many races says how many of them had a cost.
 - **PLAN.md section 11 wants to know if you chose a different agent than you expected.** No step asks for this, so twinpatch does not record it. Write it down yourself during the 20 tasks.
 
+### Step 7
+
+- **Two questions, not one.** The first comes before the planner, because the planner already uses credits. The second shows the task list. No task runs before the second "y".
+- **The check of a task never goes to a shell,** because it comes from an AI. twinpatch splits it at spaces and rejects quotes, pipes, `&&`, variables and wildcards. You still have to read it: `rm` is also a simple command.
+- **The planner and the reviewer only read.** They get the mode `read-only` if the agent has it (Codex), else `default` (Claude). twinpatch answers every permission question of them with "no". They work in their own worktree, and twinpatch throws away what they change there.
+- **At most 8 tasks, 3 workers at the same time, and 1 retry.** After the retry, twinpatch asks you before each new try.
+- **Tasks run one after the other if they name the same file,** or if one names a folder that contains a file of the other.
+- **If two results do not fit together,** the second task starts again on top of the first one, one time.
+- **A worker can change files that are not in its list.** twinpatch shows a warning, but keeps the change.
+- **If a task is not done, the tasks that need it do not run.** The others do, and you can still apply their result.
+- **Without `[roles.reviewer]` the planner's agent also reviews.** You can add your own roles for workers. The planner sees their names.
+- **Internal commits.** twinpatch puts the results together in git commits that no branch points to. They have the author "twinpatch". git removes them later by itself.
+- **Team mode uses plain text,** and its runs are not in `stats`, because `stats` is about which agent wins a race.
+- **"Time" is the planner's time plus the time from your approval to the review.** It includes the time in which twinpatch waits for your answers in between. The line "Agents" counts only the work.
+- **Two bugs found in this step, both with a test now.** In plain text, an open question could stop the other agent, and the wait counted as its work.
+
 ## Open problems
+
+- **Nobody measured if team mode saves anything.** PLAN.md section 8 says to measure this before you claim it.
 
 - **The terms of OpenAI for Codex are not checked.** The roadmap says to read them before Step 4. Read them before you use Codex here. A web search on 27 December 2026 found no text from OpenAI about ACP or other clients. Start at https://help.openai.com/en/articles/11369540 and https://developers.openai.com/codex/auth.
 

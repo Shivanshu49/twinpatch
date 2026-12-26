@@ -14,14 +14,20 @@ use crate::workspace::{Patch, Run, Worktree};
 
 /// Everything that one agent needs for its work.
 pub struct Task {
+    /// The name for the user. In a race it is the agent, in team mode the task.
     pub name: String,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// The agent must not change files. All its permission questions get a "no".
+    pub read_only: bool,
+    pub setup: Option<Vec<String>>,
+    pub check: Option<Vec<String>>,
+    /// Run the check also if the agent changed nothing.
+    pub check_always: bool,
     command: String,
-    prompt: String,
     run: String,
     worktree: Worktree,
     log: PathBuf,
-    setup: Option<Vec<String>>,
-    check: Option<Vec<String>>,
     limit: Duration,
     check_limit: Duration,
 }
@@ -31,6 +37,8 @@ pub struct Outcome {
     pub name: String,
     /// Why there is no result, for example "claude is not signed in".
     pub error: Option<String>,
+    /// Everything that the agent wrote.
+    pub answer: String,
     pub patch: Patch,
     /// `None` if no check command is set, or if the agent changed nothing.
     pub check: Option<Check>,
@@ -45,6 +53,7 @@ impl Outcome {
         Self {
             name,
             error: None,
+            answer: String::new(),
             patch: Patch::default(),
             check: None,
             time: Duration::ZERO,
@@ -81,88 +90,125 @@ impl Outcome {
 }
 
 impl Task {
-    /// Makes the worktree for the agent `name`. The agent does not start yet.
-    pub fn prepare(run: &Run, config: &Config, name: &str, prompt: &str) -> Result<Self, String> {
+    /// Makes a worktree with the name `name` at `commit`. The agent does not start yet.
+    pub fn prepare(
+        run: &Run,
+        config: &Config,
+        name: &str,
+        agent: &str,
+        commit: &str,
+        prompt: String,
+    ) -> Result<Self, String> {
         Ok(Self {
             name: name.into(),
-            command: config.agent(name)?.command.clone(),
-            prompt: prompt.into(),
-            run: run.id.clone(),
-            worktree: run.worktree(name)?,
-            log: run.folder.join(format!("{name}.log")),
+            prompt,
+            model: None,
+            read_only: false,
             setup: config.project.setup.as_deref().map(check::shell),
             check: config.project.check.as_deref().map(check::shell),
+            check_always: false,
+            command: config.agent(agent)?.command.clone(),
+            run: run.id.clone(),
+            worktree: run.worktree(name, commit)?,
+            log: run.folder.join(format!("{name}.log")),
             limit: config.race.limit(),
             check_limit: config.project.check_limit(),
         })
     }
 
-    /// Does the work. It never fails: an error becomes a part of the outcome.
+    /// Does the whole work one time.
     pub async fn work(mut self, events: Events, stop: Stop) -> Outcome {
+        self.attempt(&events, &stop).await
+    }
+
+    /// Does the work: setup, agent, diff, check. It never fails: an error becomes a part of the
+    /// outcome. A second attempt continues in the same worktree.
+    pub async fn attempt(&mut self, events: &Events, stop: &Stop) -> Outcome {
         let mut outcome = Outcome::new(self.name.clone());
-        outcome.error = self.steps(&mut outcome, events, stop).await.err();
+        let steps = async {
+            self.run_setup(events, stop).await?;
+            self.run_agent(&mut outcome, events, stop).await?;
+            outcome.patch = self.worktree.diff()?;
+            if self.check_always || !outcome.patch.files.is_empty() {
+                outcome.check = self.run_check(events, stop).await?;
+            }
+            Ok::<_, String>(())
+        };
+        let error = steps.await.err();
+        outcome.error = error;
         outcome
     }
 
-    async fn steps(
-        &mut self,
-        outcome: &mut Outcome,
-        events: Events,
-        stop: Stop,
-    ) -> Result<(), String> {
-        let stage = async |text: &str| {
-            let _ = events
-                .send((self.name.clone(), Event::Stage(text.into())))
-                .await;
-        };
-        if let Some(setup) = &self.setup {
-            stage("setup").await;
-            let folder = &self.worktree.folder;
-            let result = check::run(
-                &self.run,
-                folder,
-                setup,
-                &self.log,
-                self.limit,
-                stop.clone(),
-            )
-            .await?;
-            if !result.passed {
-                return Err(format!("setup: {}\n{}", result.result, result.output));
-            }
-            self.worktree.mark_start()?;
-        }
+    async fn stage(&self, events: &Events, text: &str) {
+        let event = Event::Stage(text.into());
+        let _ = events.send((self.name.clone(), event)).await;
+    }
 
-        stage("working").await;
+    /// Runs the setup command, if there is one. It runs only one time in each worktree.
+    pub async fn run_setup(&mut self, events: &Events, stop: &Stop) -> Result<(), String> {
+        let Some(setup) = self.setup.take() else {
+            return Ok(());
+        };
+        self.stage(events, "setup").await;
+        let folder = &self.worktree.folder;
+        let result = check::run(
+            &self.run,
+            folder,
+            &setup,
+            &self.log,
+            self.limit,
+            stop.clone(),
+        )
+        .await?;
+        if !result.passed {
+            return Err(format!("setup: {}\n{}", result.result, result.output));
+        }
+        self.worktree.mark_start()
+    }
+
+    pub async fn run_agent(
+        &self,
+        outcome: &mut Outcome,
+        events: &Events,
+        stop: &Stop,
+    ) -> Result<(), String> {
+        self.stage(events, "working").await;
         let job = agent::Job {
             name: self.name.clone(),
             command: self.command.clone(),
+            model: self.model.clone(),
+            read_only: self.read_only,
             run: self.run.clone(),
             folder: self.worktree.folder.clone(),
             prompt: self.prompt.clone(),
             limit: self.limit,
         };
         let start = Instant::now();
-        let result = agent::run(job, events.clone(), stop.clone(), &mut outcome.cost).await;
-        outcome.time = start.elapsed();
-        result?;
-        outcome.patch = self.worktree.diff()?;
+        let mut report = agent::Report::default();
+        let result = agent::run(job, events.clone(), stop.clone(), &mut report).await;
+        outcome.time = start.elapsed().saturating_sub(report.waited);
+        outcome.cost = report.cost;
+        outcome.answer = report.text;
+        result
+    }
 
-        if let (Some(command), false) = (&self.check, outcome.patch.files.is_empty()) {
-            stage("check").await;
-            let folder = &self.worktree.folder;
-            let result = check::run(
-                &self.run,
-                folder,
-                command,
-                &self.log,
-                self.check_limit,
-                stop,
-            )
-            .await?;
-            outcome.check = Some(result);
-        }
-        Ok(())
+    /// Runs the check command, if there is one.
+    pub async fn run_check(&self, events: &Events, stop: &Stop) -> Result<Option<Check>, String> {
+        let Some(check) = &self.check else {
+            return Ok(None);
+        };
+        self.stage(events, "check").await;
+        let folder = &self.worktree.folder;
+        check::run(
+            &self.run,
+            folder,
+            check,
+            &self.log,
+            self.check_limit,
+            stop.clone(),
+        )
+        .await
+        .map(Some)
     }
 }
 

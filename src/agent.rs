@@ -5,14 +5,16 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionModeRequest, StopReason, TextContent,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionId, SessionModeState,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    StopReason, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, schema};
 use agent_client_protocol::{
@@ -35,9 +37,13 @@ pub enum Event {
     Tool(String),
     /// Something that the user should know.
     Warning(String),
-    /// The agent asks for permission. Send `true` only if the user said yes.
+    /// Someone needs a yes or no. Send `true` only if the user said yes.
     Question {
+        /// For example "asks for permission".
+        intro: &'static str,
         text: String,
+        /// For example "Allow this one time?".
+        prompt: &'static str,
         answer: oneshot::Sender<bool>,
     },
 }
@@ -81,11 +87,32 @@ pub type Stop = watch::Receiver<bool>;
 pub struct Job {
     pub name: String,
     pub command: String,
+    /// The name or ID of a model. `None` keeps the default of the agent.
+    pub model: Option<String>,
+    /// The agent must not change files. All its permission questions get a "no".
+    pub read_only: bool,
     pub run: String,
     pub folder: PathBuf,
     pub prompt: String,
     pub limit: Duration,
 }
+
+/// What an agent leaves after its work.
+#[derive(Default)]
+pub struct Report {
+    /// The last cost that the agent reported.
+    pub cost: Option<Cost>,
+    /// Everything that it wrote, up to a limit.
+    pub text: String,
+    /// How long it waited for answers of the user. This is not work.
+    pub waited: Duration,
+}
+
+/// The maximum size of the text in a report. A plan or a review is much smaller.
+const MAX_TEXT: usize = 1_000_000;
+
+/// The mode of Codex for reading. Claude has no such mode, so there `ASKING_MODES` must do.
+const READING_MODE: &str = "read-only";
 
 /// Modes in which an agent asks the user before it does something risky.
 /// Claude calls it "default" and Codex calls it "workspace-write". Both start in another mode.
@@ -97,13 +124,8 @@ pub const SIGN_IN_HELP: &str = "Claude Code: `claude auth status` and `claude au
 
 /// Starts the agent, sends the prompt and waits until the agent is finished.
 /// When this function returns, the agent process is stopped.
-/// `cost` gets the last cost that the agent reported, also if the agent fails later.
-pub async fn run(
-    job: Job,
-    events: Events,
-    stop: Stop,
-    cost: &mut Option<Cost>,
-) -> Result<(), String> {
+/// `report` also has content if the agent fails.
+pub async fn run(job: Job, events: Events, stop: Stop, report: &mut Report) -> Result<(), String> {
     let command = split_command(&job.command)?;
     let (program, arguments) = process::guarded(&job.run, &job.folder, &command)?;
     let agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
@@ -112,8 +134,9 @@ pub async fn run(
     let (for_updates, for_questions) = (events.clone(), events.clone());
     let (updates_name, questions_name) = (name.clone(), name.clone());
 
-    let reported = Arc::new(Mutex::new(None));
-    let for_cost = reported.clone();
+    let read_only = job.read_only;
+    let shared = Arc::new(Mutex::new(Report::default()));
+    let (for_report, for_waiting) = (shared.clone(), shared.clone());
 
     let result = Client
         .v1()
@@ -121,11 +144,16 @@ pub async fn run(
             async move |notification: SessionNotification, _connection| {
                 if let SessionUpdate::UsageUpdate(usage) = &notification.update
                     && let Some(cost) = usage.cost.as_ref().and_then(check_cost)
-                    && let Ok(mut reported) = for_cost.lock()
+                    && let Ok(mut report) = for_report.lock()
                 {
-                    *reported = Some(cost);
+                    report.cost = Some(cost);
                 }
                 if let Some(event) = translate(notification.update) {
+                    if let (Event::Text(text), Ok(mut report)) = (&event, for_report.lock())
+                        && report.text.len() < MAX_TEXT
+                    {
+                        report.text += text;
+                    }
                     // An error means that nobody listens any more. Then the event is not needed.
                     let _ = for_updates.send((updates_name.clone(), event)).await;
                 }
@@ -137,10 +165,25 @@ pub async fn run(
             async move |request: RequestPermissionRequest, responder, _connection| {
                 let (answer, reply) = oneshot::channel();
                 let text = question_text(&request);
-                let event = Event::Question { text, answer };
+                if read_only {
+                    // Saying "no" without a question is safe. Only a "yes" needs the user.
+                    let event = Event::Tool(format!("rejected, because it only reads: {text}"));
+                    let _ = for_questions.send((questions_name.clone(), event)).await;
+                    return responder.respond(permission_answer(&request, false));
+                }
+                let event = Event::Question {
+                    intro: "asks for permission",
+                    text,
+                    prompt: "Allow this one time?",
+                    answer,
+                };
+                let asked = Instant::now();
                 let _ = for_questions.send((questions_name.clone(), event)).await;
                 // No reply counts as "no".
                 let allowed = reply.await.unwrap_or(false);
+                if let Ok(mut report) = for_waiting.lock() {
+                    report.waited += asked.elapsed();
+                }
                 responder.respond(permission_answer(&request, allowed))
             },
             agent_client_protocol::on_receive_request!(),
@@ -157,7 +200,9 @@ pub async fn run(
         })
         .await;
 
-    *cost = reported.lock().map_or(None, |mut reported| reported.take());
+    if let Ok(mut shared) = shared.lock() {
+        *report = std::mem::take(&mut *shared);
+    }
     match result {
         Ok(result) => result,
         Err(error) => Err(explain(&name, &error)),
@@ -187,6 +232,12 @@ async fn talk(
         .block_task()
         .await?;
     let id = session.session_id;
+    if let Some(model) = &job.model {
+        let options = session.config_options.unwrap_or_default();
+        if let Err(problem) = set_model(connection, &id, &options, model).await? {
+            return Ok(Err(problem));
+        }
+    }
     if let Some(modes) = session.modes {
         set_mode(connection, &id, &modes, job, events).await?;
     }
@@ -208,6 +259,54 @@ async fn talk(
     Ok(Ok(()))
 }
 
+/// Changes the model. The settings can have the ID of a model or its name.
+async fn set_model(
+    connection: &ConnectionTo<Agent>,
+    session: &SessionId,
+    options: &[SessionConfigOption],
+    wanted: &str,
+) -> Result<Result<(), String>, Error> {
+    let model = options.iter().find_map(|option| match &option.kind {
+        SessionConfigKind::Select(select)
+            if option.category == Some(SessionConfigOptionCategory::Model) =>
+        {
+            Some((&option.id, select))
+        }
+        _ => None,
+    });
+    let Some((id, select)) = model else {
+        return Ok(Err(format!(
+            "this agent cannot change its model, so remove model = {wanted:?} from the settings"
+        )));
+    };
+    let choices: Vec<&SessionConfigSelectOption> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => Vec::new(),
+    };
+    let found = choices.iter().find(|choice| {
+        choice.value.to_string() == wanted || choice.name.eq_ignore_ascii_case(wanted)
+    });
+    let Some(found) = found else {
+        let known: Vec<String> = choices
+            .iter()
+            .map(|c| one_line(&c.value.to_string()))
+            .collect();
+        return Ok(Err(format!(
+            "this agent has no model {wanted:?}. It has: {}",
+            known.join(", ")
+        )));
+    };
+    if found.value != select.current_value {
+        let request =
+            SetSessionConfigOptionRequest::new(session.clone(), id.clone(), found.value.clone());
+        connection.send_request(request).block_task().await?;
+    }
+    Ok(Ok(()))
+}
+
 /// Makes sure that the agent asks the user, instead of deciding by itself.
 async fn set_mode(
     connection: &ConnectionTo<Agent>,
@@ -220,7 +319,9 @@ async fn set_mode(
         let mut all = modes.available_modes.iter();
         all.find(|mode| *mode.id.0 == *wanted).map(|mode| &mode.id)
     };
-    let Some(mode) = ASKING_MODES.iter().find_map(|wanted| available(wanted)) else {
+    let reading = available(READING_MODE).filter(|_| job.read_only);
+    let asking = || ASKING_MODES.iter().find_map(|wanted| available(wanted));
+    let Some(mode) = reading.or_else(asking) else {
         let current = clean(&modes.current_mode_id.to_string());
         let text = format!(
             "twinpatch does not know the permission modes of this agent. \
@@ -322,6 +423,12 @@ pub fn to_json(value: &impl Serialize) -> Result<String, String> {
     Ok(message.params.to_string())
 }
 
+/// The same with line breaks, for people.
+pub fn to_pretty_json(value: &impl Serialize) -> Result<String, String> {
+    let message = UntypedMessage::new("json", value).map_err(|error| error.to_string())?;
+    Ok(format!("{:#}", message.params))
+}
+
 /// Reads JSON. The error says what is wrong.
 pub fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     // The type of `params` is the JSON type, so `parse` knows what to make.
@@ -341,7 +448,7 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     clean(&text.replace(['\n', '\t'], " "))
 }
 

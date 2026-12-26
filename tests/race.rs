@@ -4,8 +4,9 @@ mod common;
 
 use std::io::{Read, Write};
 use std::process::Child;
+use std::time::{Duration, Instant};
 
-use common::{Project, Run, assert_clean, finish, send_signal};
+use common::{Project, Run, assert_clean, finish, send_signal, wait_until};
 
 const HELLO: &[&str] = &[
     "write:hello.txt=from a\\n",
@@ -119,6 +120,30 @@ fn permission_questions_name_the_agent() {
     assert!(run.out.contains("answer=once"), "{run:?}");
 }
 
+#[test]
+fn a_question_does_not_stop_the_other_agent_or_count_as_work() {
+    let project = Project::new();
+    let marker = project.base.join("b-is-finished");
+    let mark = format!("write:{}=1", marker.display());
+    // More messages than twinpatch keeps in its queue.
+    let mut b = vec!["say:line\\n"; 300];
+    b.push(&mark);
+    let settings = "[race]\nagents = [\"a\", \"b\"]";
+    project.settings(&[("a", &["ask:a.txt=1"]), ("b", &b)], settings);
+
+    let mut child = project.start(&["race", "go"]);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"y\n").unwrap();
+    let start = Instant::now();
+    wait_until("agent b works while a waits", || marker.exists());
+    std::thread::sleep(Duration::from_millis(2100).saturating_sub(start.elapsed()));
+    stdin.write_all(b"y\nq\n").unwrap();
+    let run = finish(child);
+    assert_eq!(run.out.matches("[b] line").count(), 300);
+    let time = run.out.lines().find(|line| line.starts_with("Time"));
+    assert!(time.unwrap().contains("0m 00s"), "{time:?}");
+}
+
 /// Reads the output until the menu is visible.
 fn wait_for_menu(child: &mut Child) -> String {
     let (mut text, mut byte) = (Vec::new(), [0]);
@@ -164,6 +189,21 @@ fn a_conflict_changes_nothing_and_saves_the_result() {
     assert!(saved.contains("+TWO"));
     std::fs::remove_dir_all(project.cache().join("twinpatch/saved")).unwrap();
     assert_clean(&project);
+}
+
+#[test]
+fn a_conflict_about_a_new_file_leaves_no_file_behind() {
+    let project = two_agents(HELLO, OTHER, "");
+    let mut child = start_race(&project);
+    project.write("other.txt", "mine\n");
+    project.commit();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"a\n2\n").unwrap();
+    let text = wait_for_menu(&mut child);
+    assert!(text.contains("conflict"), "{text}");
+    assert!(finish(child).ok);
+    assert_eq!(project.git(&["status", "--porcelain"]), "");
+    assert_eq!(project.read("other.txt"), "mine\n");
 }
 
 #[test]

@@ -95,15 +95,11 @@ impl Project {
         let file = file.as_os_str();
         let apply = ["apply", "--3way", "--whitespace=nowarn"].map(OsStr::new);
 
-        // First try it on a copy of the git index, which is git's list of all files.
-        // The user can have made a new commit during the race, so there can be a conflict.
-        let index = run.folder.join("try.index");
-        let on_copy = |arguments: &[&OsStr]| {
-            let mut command = git_command(&self.root);
-            output(command.env("GIT_INDEX_FILE", &index).args(arguments))
-        };
-        on_copy(&["read-tree".as_ref(), "HEAD".as_ref()])?;
-        if let Err(error) = on_copy(&[&apply[..], &["--cached".as_ref(), file]].concat()) {
+        // First try it without the project folder. The user can have made a new commit during
+        // the race, so there can be a conflict.
+        let trial = Trial::new(run)?;
+        trial.git(&["read-tree", "HEAD"].map(OsStr::new))?;
+        if let Err(error) = trial.apply(file) {
             // Keep the changes outside the run folder, because that is deleted at the end.
             let saved = cache_folder()?.join("saved");
             make_folder(&saved, true).map_err(failed)?;
@@ -137,7 +133,8 @@ pub struct Run {
     pub id: String,
     pub folder: PathBuf,
     project: PathBuf,
-    base: String,
+    /// The commit of the project when the run started.
+    pub base: String,
     removed: bool,
 }
 
@@ -170,8 +167,8 @@ impl Run {
         Err("cannot find a free run ID".into())
     }
 
-    /// Makes a second copy of the project at the base commit, on its own branch.
-    pub fn worktree(&self, name: &str) -> Result<Worktree, String> {
+    /// Makes a second copy of the project at `commit`, on its own branch.
+    pub fn worktree(&self, name: &str, commit: &str) -> Result<Worktree, String> {
         let folder = self.folder.join(name);
         let branch = format!("twinpatch/{}/{name}", self.id);
         let arguments: [&OsStr; 7] = [
@@ -181,7 +178,7 @@ impl Run {
             "-b".as_ref(),
             branch.as_ref(),
             folder.as_ref(),
-            self.base.as_ref(),
+            commit.as_ref(),
         ];
         git(&self.project, &arguments)?;
         let git_folder = git_line(&folder, &["rev-parse", "--absolute-git-dir"])?;
@@ -194,10 +191,81 @@ impl Run {
         Ok(worktree)
     }
 
+    /// Adds the changes of one task to `commit` and returns the new commit.
+    /// No branch points to that commit, so the user never sees it.
+    pub fn combine(&self, commit: &str, name: &str, patch: &Patch) -> Result<String, String> {
+        if patch.files.is_empty() {
+            return Ok(commit.into());
+        }
+        let file = self.folder.join("combine.patch");
+        std::fs::write(&file, &patch.bytes)
+            .map_err(|error| format!("cannot write the changes to a file: {error}"))?;
+        let trial = Trial::new(self)?;
+        trial.git(&["read-tree", commit].map(OsStr::new))?;
+        trial.apply(file.as_os_str())?;
+        let tree = trial.git(&["write-tree".as_ref()])?;
+        trial.git(&["commit-tree", &tree, "-p", commit, "-m", name].map(OsStr::new))
+    }
+
+    /// Everything that changed between the start of the run and `commit`.
+    pub fn difference(&self, commit: &str) -> Result<Patch, String> {
+        Patch::read(|arguments| {
+            git(
+                &self.project,
+                &[arguments, &[self.base.as_str(), commit]].concat(),
+            )
+        })
+    }
+
     /// Removes the worktrees, the branches and the folder.
     pub fn remove(&mut self) -> Result<(), String> {
         self.removed = true;
         delete_run(&self.folder)
+    }
+}
+
+/// A place to try changes. It uses the history of the project, but not its files or its index.
+///
+/// The empty folder is important. After some conflicts, `git apply --cached` leaves a file in the
+/// folder where it runs, and that must never be the folder of the user.
+struct Trial {
+    git_folder: String,
+    folder: PathBuf,
+}
+
+/// The name of the folder of a `Trial`. It is not a worktree.
+const TRIAL: &str = "trial.tmp";
+
+impl Trial {
+    fn new(run: &Run) -> Result<Self, String> {
+        let folder = run.folder.join(TRIAL);
+        let failed = |error| format!("cannot make {}: {error}", folder.display());
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder).map_err(failed)?;
+        }
+        make_folder(&folder, false).map_err(failed)?;
+        let git_folder = git_line(&run.project, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(Self { git_folder, folder })
+    }
+
+    fn git(&self, arguments: &[&OsStr]) -> Result<String, String> {
+        let mut command = git_command(&self.folder);
+        command
+            .env("GIT_DIR", &self.git_folder)
+            .env("GIT_WORK_TREE", &self.folder)
+            .env("GIT_INDEX_FILE", self.folder.with_extension("index"));
+        // Commits need a name. These commits are internal, and nobody sees them.
+        for role in ["AUTHOR", "COMMITTER"] {
+            command.env(format!("GIT_{role}_NAME"), "twinpatch");
+            command.env(format!("GIT_{role}_EMAIL"), "twinpatch@localhost");
+        }
+        let bytes = output(command.args(arguments))?;
+        Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    }
+
+    fn apply(&self, patch: &OsStr) -> Result<(), String> {
+        let apply = ["apply", "--cached", "--3way", "--whitespace=nowarn"].map(OsStr::new);
+        self.git(&[&apply[..], &[patch]].concat()).map(drop)
     }
 }
 
@@ -232,36 +300,7 @@ impl Worktree {
     /// Everything that changed since `mark_start`, including new files.
     pub fn diff(&self) -> Result<Patch, String> {
         self.git(&["add", "-A"])?;
-        let diff = |extra: &[&str]| {
-            let fixed = [
-                "diff",
-                "--cached",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-            ];
-            self.git(&[&fixed, extra, &[self.start.as_str()]].concat())
-        };
-        let mut patch = Patch {
-            bytes: diff(&["--binary", "--full-index"])?,
-            text: crate::agent::clean(&String::from_utf8_lossy(&diff(&[])?)),
-            ..Patch::default()
-        };
-        // Each entry is "added<TAB>removed<TAB>path". A binary file has "-" for the numbers.
-        for entry in String::from_utf8_lossy(&diff(&["--numstat", "-z"])?).split('\0') {
-            let mut parts = entry.splitn(3, '\t');
-            if let (Some(added), Some(removed), Some(path)) =
-                (parts.next(), parts.next(), parts.next())
-            {
-                patch.added += added.parse().unwrap_or(0);
-                patch.removed += removed.parse().unwrap_or(0);
-                patch.files.push(path.to_string());
-            }
-        }
-        Ok(patch)
+        Patch::read(|arguments| self.git(&[arguments, &["--cached", self.start.as_str()]].concat()))
     }
 
     /// The git folder is given directly. The file `.git` in the worktree is not used, because an
@@ -284,6 +323,40 @@ pub struct Patch {
     pub files: Vec<String>,
     pub added: u64,
     pub removed: u64,
+}
+
+impl Patch {
+    /// Runs `git diff` in different forms. `git` adds what to compare and runs the command.
+    fn read(git: impl Fn(&[&str]) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+        // The settings of the user can change the form of a diff. These options prevent that.
+        let fixed = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        let diff = |extra: &[&str]| git(&[&fixed, extra].concat());
+        let mut patch = Self {
+            bytes: diff(&["--binary", "--full-index"])?,
+            text: crate::agent::clean(&String::from_utf8_lossy(&diff(&[])?)),
+            ..Self::default()
+        };
+        // Each entry is "added<TAB>removed<TAB>path". A binary file has "-" for the numbers.
+        for entry in String::from_utf8_lossy(&diff(&["--numstat", "-z"])?).split('\0') {
+            let mut parts = entry.splitn(3, '\t');
+            if let (Some(added), Some(removed), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                patch.added += added.parse().unwrap_or(0);
+                patch.removed += removed.parse().unwrap_or(0);
+                patch.files.push(path.to_string());
+            }
+        }
+        Ok(patch)
+    }
 }
 
 fn cache_folder() -> Result<PathBuf, String> {
@@ -376,7 +449,7 @@ fn delete_run(folder: &Path) -> Result<(), String> {
         if entry.file_type().map_err(failed)?.is_dir() {
             let worktree = entry.path();
             std::fs::remove_dir_all(&worktree).map_err(failed)?;
-            if has_project {
+            if has_project && entry.file_name() != TRIAL {
                 // The files are gone already. This removes what git remembers about them.
                 let arguments = ["worktree", "remove", "--force"].map(OsStr::new);
                 git(

@@ -2,7 +2,7 @@
 
 Give one coding task to two AI agents. Compare the results. Keep the better one.
 
-> **Status: planning.** No code exists yet. `twinpatch` is a working name.
+> **Status: v0.4, tested only with a fake agent.** No real agent ran yet, and there is no release. [PROGRESS.md](PROGRESS.md) lists what is open. `twinpatch` is a working name.
 
 ![How twinpatch works](docs/how-it-works.png)
 
@@ -18,7 +18,7 @@ Many developers pay for more than one coding agent, such as Claude Code, Codex a
 4. You see both diffs with test result, time and reported cost.
 5. You pick one. twinpatch puts it in your branch, not committed.
 
-Later, **team mode** lets a strong model plan a big goal and cheaper agents do the small tasks in parallel.
+**Team mode** lets a strong model plan a big goal and cheaper agents do the small tasks in parallel.
 
 ## Rules that do not change
 
@@ -33,9 +33,10 @@ Later, **team mode** lets a strong model plan a big goal and cheaper agents do t
 |---|---|
 | [PLAN.md](PLAN.md) | What to build, and how |
 | [ROADMAP.md](ROADMAP.md) | Steps, dates and the prompt for each step |
-| [USAGE.md](USAGE.md) | How the finished tool will work |
+| [PROGRESS.md](PROGRESS.md) | What is done, decisions and open problems |
+| [USAGE.md](USAGE.md) | How to use the tool |
 | [AGENTS.md](AGENTS.md) | Rules for the coding agent that builds this |
 | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | The diagram, explained |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Similar tools, login rules and sources |
 
-Start with **Step 0** in [ROADMAP.md](ROADMAP.md).
+To try it, read [USAGE.md](USAGE.md).

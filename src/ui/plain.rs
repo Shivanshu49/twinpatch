@@ -1,5 +1,6 @@
 //! Plain text output, and questions that the user answers with a line of text.
 
+use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
@@ -60,9 +61,12 @@ impl Plain {
 
     /// Shows what will run. The commands come from a file in the project, so the user must see them.
     pub fn commands(&mut self, config: &Config, agents: &[&str]) -> Result<(), String> {
-        for name in agents {
-            let command = clean(&config.agent(name)?.command);
-            self.line(&format!("  agent {name}: {command}"));
+        for (index, name) in agents.iter().enumerate() {
+            // In team mode, two roles can have the same agent.
+            if !agents[..index].contains(name) {
+                let command = clean(&config.agent(name)?.command);
+                self.line(&format!("  agent {name}: {command}"));
+            }
         }
         let project = &config.project;
         for (name, command) in [("setup", &project.setup), ("check", &project.check)] {
@@ -161,21 +165,32 @@ impl Plain {
         work: impl Future<Output = T>,
     ) -> T {
         tokio::pin!(work);
-        let result = loop {
-            tokio::select! {
-                // First events, then the end of the work, so that no event is missed.
-                biased;
-                Some((name, event)) = events.recv() => {
-                    tokio::select! {
-                        () = self.event(&name, event) => {}
-                        // The work can also end while a question is open, for example by Ctrl+C.
-                        result = &mut work => break result,
-                    }
+        // Events that came while a question was open. They wait here, so that the other agents
+        // can continue and their text does not hide the question.
+        let mut later = VecDeque::new();
+        let result = 'work: loop {
+            let (name, event) = match later.pop_front() {
+                Some(event) => event,
+                None => tokio::select! {
+                    // First events, then the end of the work, so that no event is missed.
+                    biased;
+                    Some(event) = events.recv() => event,
+                    result = &mut work => break result,
+                },
+            };
+            let shown = self.event(&name, event);
+            tokio::pin!(shown);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut shown => break,
+                    Some(event) = events.recv() => later.push_back(event),
+                    // The work can also end while a question is open, for example by Ctrl+C.
+                    result = &mut work => break 'work result,
                 }
-                result = &mut work => break result,
             }
         };
-        while let Ok((name, event)) = events.try_recv() {
+        while let Some((name, event)) = later.pop_front().or_else(|| events.try_recv().ok()) {
             // Dropping an open question means "no".
             if !matches!(event, Event::Question { .. }) {
                 self.event(&name, event).await;
@@ -191,10 +206,15 @@ impl Plain {
             Event::Text(text) => self.text(name, &text),
             Event::Tool(title) => self.line(&format!("[{name}] > {title}")),
             Event::Warning(text) => self.line(&format!("[{name}] warning: {text}")),
-            Event::Question { text, mut answer } => {
-                self.line(&format!("\n[{name}] asks for permission:\n{text}"));
+            Event::Question {
+                intro,
+                text,
+                prompt,
+                mut answer,
+            } => {
+                self.line(&format!("\n[{name}] {intro}:\n{text}"));
                 tokio::select! {
-                    allowed = self.confirm("Allow this one time?") => {
+                    allowed = self.confirm(prompt) => {
                         let _ = answer.send(allowed);
                     }
                     // The agent stopped, so the question is not needed any more.

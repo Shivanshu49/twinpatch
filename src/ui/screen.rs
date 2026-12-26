@@ -210,7 +210,7 @@ impl App {
             Event::Text(text) => panel.write(&text),
             Event::Tool(title) => panel.write_line(&format!("> {title}")),
             Event::Warning(text) => panel.write_line(&format!("warning: {text}")),
-            Event::Question { text, answer } => {
+            Event::Question { text, answer, .. } => {
                 panel.question = Some(Question {
                     text,
                     answer,
@@ -547,8 +547,13 @@ mod tests {
 
     fn ask(app: &mut App, name: &str, text: &str) -> oneshot::Receiver<bool> {
         let (answer, reply) = oneshot::channel();
-        let text = text.into();
-        app.event(name, Event::Question { text, answer });
+        let question = Event::Question {
+            intro: "asks for permission",
+            text: text.into(),
+            prompt: "Allow this one time?",
+            answer,
+        };
+        app.event(name, question);
         reply
     }
 

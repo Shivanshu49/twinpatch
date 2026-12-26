@@ -6,6 +6,7 @@ mod config;
 mod process;
 mod race;
 mod store;
+mod team;
 mod ui;
 mod workspace;
 
@@ -45,6 +46,8 @@ enum Command {
         #[arg(long)]
         plain: bool,
     },
+    /// Let a planner split a big goal into tasks, and let other agents do them
+    Team { goal: String },
     /// Show how often each agent won
     Stats {
         /// Count only the races of the current project
@@ -81,6 +84,7 @@ async fn main() -> ExitCode {
         Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Race { task, plain } => race(&task, plain).await,
+        Command::Team { goal } => team(&goal).await,
         Command::Stats { project } => stats(project),
         Command::Clean => clean().await,
         Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
@@ -102,7 +106,7 @@ async fn ask(name: &str, prompt: &str) -> Result<(), String> {
     project.check_clean()?;
     let stop = stop_on_signal()?;
     let mut run = Run::create(&project)?;
-    let task = Task::prepare(&run, &config, name, prompt)?;
+    let task = Task::prepare(&run, &config, name, name, &run.base, prompt.into())?;
 
     let (sender, events) = mpsc::channel(100);
     let mut screen = Plain::default();
@@ -208,7 +212,8 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
     let (sender, events) = mpsc::channel(100);
     let mut tasks = Vec::new();
     for name in names {
-        tasks.push(Task::prepare(&run, &config, name, prompt)?);
+        let prompt = prompt.to_string();
+        tasks.push(Task::prepare(&run, &config, name, name, &run.base, prompt)?);
     }
     let mut racers: Vec<Racer> = tasks
         .into_iter()
@@ -280,6 +285,41 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
     }
     run.remove()?;
     result.map(drop)
+}
+
+async fn team(goal: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    // The planner and the worker must be in the settings. The reviewer is optional.
+    let mut roles = vec!["planner", "worker", "reviewer"];
+    for name in &roles {
+        config.role(name)?;
+    }
+    roles.extend(
+        config
+            .worker_roles()
+            .iter()
+            .filter(|name| **name != "worker"),
+    );
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen
+        .line("Team mode uses credits for each of these agents. Some of them work several times.");
+    let mut agents = Vec::new();
+    for name in roles {
+        let role = config.role(name)?;
+        screen.line(&format!("  {name}: {}", role.describe()));
+        agents.push(role.agent.as_str());
+    }
+    screen.commands(&config, &agents)?;
+    let stop = stop_on_signal()?;
+    if !confirm_start(&mut screen, "Start the planner?", &stop).await? {
+        return Ok(());
+    }
+    let mut run = Run::create(&project)?;
+    let result = team::run(&project, &run, &config, goal, &mut screen, stop).await;
+    run.remove()?;
+    result
 }
 
 fn stats(only_this_project: bool) -> Result<(), String> {

@@ -21,6 +21,7 @@ pub struct Config {
     pub race: Race,
     pub history: History,
     pub agents: BTreeMap<String, Agent>,
+    pub roles: BTreeMap<String, Role>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +87,25 @@ pub struct Agent {
     pub command: String,
 }
 
+/// Which agent and model does a part of the team work.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    pub agent: String,
+    pub model: Option<String>,
+}
+
+impl Role {
+    pub fn describe(&self) -> String {
+        let model = self.model.as_deref().map(|model| format!("model {model}"));
+        format!(
+            "{}, {}",
+            self.agent,
+            model.unwrap_or("default model".into())
+        )
+    }
+}
+
 impl Config {
     /// Reads the file in `folder`. Without a file, it uses the defaults.
     pub fn load(folder: &Path) -> Result<Self, String> {
@@ -133,6 +153,29 @@ impl Config {
             }
             _ => Err("a race needs two different agents. Change `agents` in [race]".into()),
         }
+    }
+
+    /// The settings of a role. Without a reviewer, the planner also reviews.
+    pub fn role(&self, name: &str) -> Result<&Role, String> {
+        let role = match self.roles.get(name) {
+            None if name == "reviewer" => return self.role("planner"),
+            None => {
+                return Err(format!(
+                    "team mode needs a role {name:?}. Add this to {FILE}:\n\
+                     [roles.{name}]\nagent = \"claude\"\nmodel = \"...\"   # optional"
+                ));
+            }
+            Some(role) => role,
+        };
+        self.agent(&role.agent).map(|_| role)
+    }
+
+    /// The roles that a task in a plan can have.
+    pub fn worker_roles(&self) -> Vec<&str> {
+        let names = self.roles.keys().map(String::as_str);
+        names
+            .filter(|name| !["planner", "reviewer"].contains(name))
+            .collect()
     }
 
     pub fn agent(&self, name: &str) -> Result<&Agent, String> {

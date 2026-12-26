@@ -96,8 +96,18 @@ impl Project {
             .env("HOME", &self.base)
             .env("XDG_CACHE_HOME", self.cache())
             .env("XDG_DATA_HOME", self.base.join("data"))
+            .env("EDITOR", self.base.join("editor"))
+            .env_remove("VISUAL")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+    }
+
+    /// Makes a small program that twinpatch starts as the text editor.
+    pub fn editor(&self, script: &str) {
+        let path = self.base.join("editor");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(path, mode).unwrap();
     }
 
     pub fn cache(&self) -> PathBuf {
@@ -190,10 +200,14 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Reads the output of a running twinpatch until the fake agent has said its process numbers.
+/// It reads single bytes, so that the next call finds everything that comes later.
 pub fn read_pids(child: &mut Child) -> Vec<String> {
-    use std::io::{BufRead, BufReader};
-    for line in BufReader::new(child.stdout.as_mut().unwrap()).lines() {
-        if let Some((_, pids)) = line.unwrap().split_once("pids=") {
+    use std::io::Read;
+    let (mut line, mut byte) = (String::new(), [0]);
+    while child.stdout.as_mut().unwrap().read(&mut byte).unwrap() > 0 {
+        if byte != *b"\n" {
+            line.push(byte[0].into());
+        } else if let Some((_, pids)) = std::mem::take(&mut line).split_once("pids=") {
             return pids.split(',').map(|p| p.trim().to_string()).collect();
         }
     }
