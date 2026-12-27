@@ -1,0 +1,381 @@
+//! The commands of twinpatch.
+
+mod agent;
+mod check;
+mod config;
+mod process;
+mod race;
+mod store;
+mod team;
+mod ui;
+mod workspace;
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{mpsc, watch};
+
+use agent::Stop;
+use config::Config;
+use race::{Racer, Task};
+use ui::plain::Plain;
+use ui::screen::End;
+use workspace::{Project, Run};
+
+/// Give one coding task to two AI agents, compare the results, keep the better one.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Make the settings file twinpatch.toml
+    Init,
+    /// Check git, Node.js and each agent
+    Doctor,
+    /// Give one task to two agents, compare the results and pick one
+    Race {
+        task: String,
+        /// Use plain text also in a terminal, without the full screen
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Let a planner split a big goal into tasks, and let other agents do them
+    Team { goal: String },
+    /// Show how often each agent won
+    Stats {
+        /// Count only the races of the current project
+        #[arg(long)]
+        project: bool,
+    },
+    /// Remove old worktrees and stop lost processes
+    Clean,
+    /// Send one prompt to one agent. It works in a temporary copy, so your project does not change
+    Ask { agent: String, prompt: String },
+    /// Internal: runs a program and stops it when twinpatch stops
+    #[command(hide = true)]
+    Guard {
+        #[arg(long)]
+        parent: u32,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        folder: PathBuf,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Guard {
+            parent,
+            folder,
+            command,
+            run: _, // Only visible in the process list, so that a run can be found there.
+        } => return process::guard(parent, &folder, &command).await,
+        Command::Init => init(),
+        Command::Doctor => doctor(),
+        Command::Race { task, plain } => race(&task, plain).await,
+        Command::Team { goal } => team(&goal).await,
+        Command::Stats { project } => stats(project),
+        Command::Clean => clean().await,
+        Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One agent works in its own worktree. The user sees the answer, the diff and the check.
+/// Nothing changes in the project.
+async fn ask(name: &str, prompt: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    config.agent(name)?;
+    project.check_clean()?;
+    let stop = stop_on_signal()?;
+    let mut run = Run::create(&project)?;
+    let task = Task::prepare(&run, &config, name, name, &run.base, prompt.into())?;
+
+    let (sender, events) = mpsc::channel(100);
+    let mut screen = Plain::default();
+    let outcome = screen.show(events, task.work(sender, stop)).await;
+    run.remove()?;
+
+    if let Some(error) = outcome.error {
+        return Err(format!("{}: {error}", outcome.name));
+    }
+    screen.details(&outcome);
+    Ok(())
+}
+
+fn init() -> Result<(), String> {
+    let project = Project::find(&current_folder()?)?;
+    config::create(&project.root)?;
+    println!(
+        "Made {}. Check the commands in it, then commit it.",
+        config::FILE
+    );
+    Ok(())
+}
+
+/// Looks for the programs that twinpatch needs. It does not start an agent.
+fn doctor() -> Result<(), String> {
+    let (project, config) = open_project()?;
+    println!("ok       project {}", project.root.display());
+    let mut problems = 0;
+    let mut report = |name: &str, result: Result<String, String>| match result {
+        Ok(text) => println!("ok       {name}: {text}"),
+        Err(text) => {
+            problems += 1;
+            println!("problem  {name}: {text}");
+        }
+    };
+    report("git", version("git"));
+    let node = version("node").and_then(|version| {
+        let major = version.trim_start_matches('v').split('.').next();
+        match major.and_then(|major| major.parse::<u32>().ok()) {
+            Some(major) if major >= 22 => Ok(version),
+            _ => Err(format!(
+                "{version} is too old, the Claude adapter needs 22 or later"
+            )),
+        }
+    });
+    report("Node.js", node);
+    for (name, agent) in &config.agents {
+        let found = agent::split_command(&agent.command).and_then(|words| {
+            find_program(&words[0])
+                .map(|_| agent.command.clone())
+                .ok_or_else(|| format!("the program {:?} was not found", words[0]))
+        });
+        report(&format!("agent {name}"), found);
+    }
+    for (name, command) in [
+        ("setup", &config.project.setup),
+        ("check", &config.project.check),
+    ] {
+        println!(
+            "info     {name}: {}",
+            command.as_deref().unwrap_or("not set")
+        );
+    }
+    println!("info     twinpatch cannot see if you are signed in. Use the official commands:");
+    println!("         {}", agent::SIGN_IN_HELP);
+    match problems {
+        0 => Ok(()),
+        _ => Err(format!("{problems} problem(s) found")),
+    }
+}
+
+fn version(program: &str) -> Result<String, String> {
+    let output = std::process::Command::new(program)
+        .arg("--version")
+        .output();
+    let output = output.map_err(|error| format!("cannot run {program}: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Looks for a program in the same way as the system does.
+fn find_program(program: &str) -> Option<PathBuf> {
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    // A program with a "/" is a path. `join` keeps an absolute path as it is.
+    std::env::split_paths(&folders)
+        .map(|folder| folder.join(program))
+        .find(|path| path.is_file())
+}
+
+async fn race(prompt: &str, plain: bool) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    let names = config.racers()?;
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen.line("A race uses about double the credits, because two agents do the same work.");
+    screen.commands(&config, &names)?;
+    let stop = stop_on_signal()?;
+    if !confirm_start(&mut screen, "Start the race?", &stop).await? {
+        return Ok(());
+    }
+
+    let mut run = Run::create(&project)?;
+    let (sender, events) = mpsc::channel(100);
+    let mut tasks = Vec::new();
+    for name in names {
+        let prompt = prompt.to_string();
+        tasks.push(Task::prepare(&run, &config, name, name, &run.base, prompt)?);
+    }
+    let mut racers: Vec<Racer> = tasks
+        .into_iter()
+        .map(|task| Racer::start(task, sender.clone(), stop.clone()))
+        .collect();
+    drop(sender);
+
+    let mut outcomes = Vec::new();
+    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let result = if is_terminal && !plain {
+        let end = ui::screen::race(
+            &project,
+            &run,
+            prompt,
+            &mut racers,
+            events,
+            stop,
+            &mut outcomes,
+        )
+        .await;
+        for racer in racers {
+            println!("Stopping {}...", racer.name);
+            racer.stop();
+            outcomes.push(racer.finish().await);
+        }
+        screen.line(&ui::table(&outcomes));
+        end.map(|end| match end {
+            End::Applied(name) => {
+                screen.applied(&name);
+                Some(name)
+            }
+            End::Quit(error) => {
+                if let Some(error) = error {
+                    screen.line(&error);
+                }
+                screen.line("Nothing was applied.");
+                None
+            }
+        })
+    } else {
+        let finish = async {
+            for racer in racers {
+                outcomes.push(racer.finish().await);
+            }
+        };
+        screen.show(events, finish).await;
+        if *stop.borrow() {
+            Err("stopped".into())
+        } else {
+            tokio::select! {
+                result = screen.choose(&project, &run, &outcomes) => result,
+                () = agent::stopped(stop) => Err("stopped".into()),
+            }
+        }
+    };
+    // The history is less important than the result, so an error here is only a warning.
+    if let Ok(winner) = &result
+        && outcomes.iter().any(|outcome| outcome.error.is_none())
+        && let Err(error) = store::save(
+            &config.history,
+            &run.id,
+            &project.root,
+            prompt,
+            &outcomes,
+            winner.as_deref(),
+        )
+    {
+        eprintln!("warning: {error}");
+    }
+    run.remove()?;
+    result.map(drop)
+}
+
+async fn team(goal: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    // The planner and the worker must be in the settings. The reviewer is optional.
+    let mut roles = vec!["planner", "worker", "reviewer"];
+    for name in &roles {
+        config.role(name)?;
+    }
+    roles.extend(
+        config
+            .worker_roles()
+            .iter()
+            .filter(|name| **name != "worker"),
+    );
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen
+        .line("Team mode uses credits for each of these agents. Some of them work several times.");
+    let mut agents = Vec::new();
+    for name in roles {
+        let role = config.role(name)?;
+        screen.line(&format!("  {name}: {}", role.describe()));
+        agents.push(role.agent.as_str());
+    }
+    screen.commands(&config, &agents)?;
+    let stop = stop_on_signal()?;
+    if !confirm_start(&mut screen, "Start the planner?", &stop).await? {
+        return Ok(());
+    }
+    let mut run = Run::create(&project)?;
+    let result = team::run(&project, &run, &config, goal, &mut screen, stop).await;
+    run.remove()?;
+    result
+}
+
+fn stats(only_this_project: bool) -> Result<(), String> {
+    if !only_this_project {
+        return store::stats(None);
+    }
+    let project = Project::find(&current_folder()?)?;
+    store::stats(Some(&project.root))
+}
+
+/// Asks before twinpatch uses credits. Ctrl+C works here too.
+async fn confirm_start(screen: &mut Plain, question: &str, stop: &Stop) -> Result<bool, String> {
+    tokio::select! {
+        yes = screen.confirm(question) => Ok(yes),
+        () = agent::stopped(stop.clone()) => Err("stopped".into()),
+    }
+}
+
+async fn clean() -> Result<(), String> {
+    let report = workspace::clean().await?;
+    if report.is_empty() {
+        println!("There is nothing to clean.");
+    }
+    for line in report {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Finds the git project of the current folder and reads its settings.
+fn open_project() -> Result<(Project, Config), String> {
+    let project = Project::find(&current_folder()?)?;
+    let config = Config::load(&project.root)?;
+    Ok((project, config))
+}
+
+fn current_folder() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|error| format!("cannot find the current folder: {error}"))
+}
+
+/// Listens for Ctrl+C, a normal kill and a closed terminal.
+/// Without this, twinpatch would end at once and could not stop the agents.
+fn stop_on_signal() -> Result<Stop, String> {
+    let (sender, stop) = watch::channel(false);
+    for kind in [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+    ] {
+        let mut signals =
+            signal(kind).map_err(|error| format!("cannot listen for signals: {error}"))?;
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            signals.recv().await;
+            let _ = sender.send(true);
+        });
+    }
+    Ok(stop)
+}
