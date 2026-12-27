@@ -72,15 +72,22 @@ cargo install --locked --path .
 
 `twinpatch demo` shows a full race with two fake agents. It needs no sign-in and uses no credits. It works in a temporary folder, and deletes it at the end.
 
-For a real race, go to a git project that has a commit and no uncommitted changes.
+To open the interactive session inside a git project, run `twinpatch` with no arguments:
+
+```bash
+twinpatch
+```
+
+If the project has no `twinpatch.toml`, twinpatch suggests one, checks your computer, and offers the demo. You type a task, review the summary, and press `r` to start a race. You can also run `/demo`, `/ask`, `/stats`, `/agents`, `/setup`, `/help`, and `/quit` inside the session.
+
+All subcommands also work directly from your shell or scripts:
 
 ```bash
 twinpatch init      # makes twinpatch.toml. Open it and set `setup` and `check`
-git add twinpatch.toml && git commit -m "Add twinpatch.toml"
 twinpatch race "Add pagination to GET /orders"
 ```
 
-`check` is the command that decides pass or fail, for example `npm test`. After you apply a result, read it with `git diff` and commit it yourself, for example with `git commit -a`.
+A race ignores a new, untracked `twinpatch.toml` in the project root. `check` is the command that decides pass or fail, for example `npm test`. After you apply a result, read it with `git diff` and commit it yourself, for example with `git commit -a`.
 
 If something does not work, run `twinpatch doctor`. To try one agent first, use `twinpatch ask claude "What does this project do?"`.
 
@@ -88,6 +95,7 @@ If something does not work, run `twinpatch doctor`. To try one agent first, use 
 
 | Command | What it does |
 |---|---|
+| `twinpatch` | Opens the interactive session in a terminal, or prints help without a terminal |
 | `twinpatch demo` | Shows a race with two fake agents, without a sign-in and without credits |
 | `twinpatch init` | Makes the settings file `twinpatch.toml` |
 | `twinpatch doctor` | Looks for git, Node.js and the start command of each agent. It cannot see if you are signed in |

@@ -124,3 +124,22 @@ fn clean_works_when_the_project_is_gone_or_nothing_is_there() {
     let left = std::fs::read_dir(project.cache().join("twinpatch")).unwrap();
     assert_eq!(left.count(), 0);
 }
+
+#[test]
+fn without_a_command_and_without_a_terminal_prints_help() {
+    let project = Project::new();
+    let run = project.run(&[], "");
+    assert!(run.ok, "{run:?}");
+    assert!(run.out.contains("Usage: twinpatch"), "{run:?}");
+    assert!(run.out.contains("demo"), "{run:?}");
+    assert!(run.out.contains("race"), "{run:?}");
+
+    // Also works outside a git project.
+    let output = Command::new(TWINPATCH)
+        .current_dir(&project.base)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("Usage: twinpatch"), "{out}");
+}

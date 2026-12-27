@@ -176,6 +176,14 @@ Each of these has a test that failed before the fix.
 - **The warning about a folder that cannot be read named the wrong folder.**
 - **One old test could wait forever,** because it did not read the output of twinpatch while it waited. Linux can give a pipe only 4 KB of space. The test now reads the output. Its checks are the same.
 
+### Step 7c: interactive session
+
+- **`twinpatch` with no arguments opens one interactive session** in a real terminal, and prints help without a terminal. All subcommands stay unchanged for scripts.
+- **Enter never starts a race.** Enter opens a summary of the task, commands, credits, and project history. Only `r` (after 0.3 seconds) starts a race or `/ask`. Bracketed paste is enabled and disabled on exit and panic, so a paste only inserts single-line text into the prompt box.
+- **Seven `/` commands:** `demo`, `ask`, `stats`, `agents` (also `@`), `setup`, `help`, and `quit`. `/agents` changes the pair in memory for the current session only. `/demo` drops the screen, runs `twinpatch demo` as a child process with an argument list, and reopens the screen.
+- **Same race screen, with lanes, finish reveal, twins, and `NO_COLOR`.** Each agent has one lane above its panel with live changed-file count (`git status --porcelain` every 2 seconds), spinner, and clock. When idle, no timer ticks run. At the finish, own checks and cross-tests appear one by one in about 1 second; any key skips the reveal without doing anything else. `[screen] motion = false` turns off movement, and `[screen] twins = false` hides the ASCII twins.
+- **First start and untracked `twinpatch.toml`.** Without `twinpatch.toml` in a git project, twinpatch shows a suggested file and computer checks before writing anything (`w`). Races ignore a new, untracked `twinpatch.toml` in the project root, block on a tracked changed one or nested one, and refuse to overwrite the user's untracked file if an agent also creates `twinpatch.toml`.
+
 ## Open problems
 
 - **Codex has not finished a task yet.** It refused the models `gpt-6.3-astra` and `gpt-6.2-sol` on a ChatGPT account. Until this works, a real race between Claude and Codex is not possible.
@@ -188,7 +196,7 @@ Each of these has a test that failed before the fix.
 
 - **The terms of OpenAI for Codex are not checked.** The roadmap says to read them before Step 4. Read them before you use Codex here. A web search on 27 December 2026 found no text from OpenAI about ACP or other clients. Start at https://help.openai.com/en/articles/11369540 and https://developers.openai.com/codex/auth.
 
-- **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race` and `team` show the commands before they start. `ask` does not.
+- **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race`, `team`, and `/ask` inside the session show the commands before they start. CLI `twinpatch ask` does not.
 
 - The user's own Claude or Codex settings can contain "allow" rules. Then the agent does not ask, and twinpatch cannot see that.
 - A program that an agent moves into its own session can stay open after twinpatch stops. In Linux, the program `setsid` does this. twinpatch stops a whole process group, and such a program is not in the group any more. Nobody checked if a real agent does this.

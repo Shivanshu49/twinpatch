@@ -112,24 +112,33 @@ The owner added this step on 27 December 2026.
 
 **Done when** three real races had cross-tests, and you know if they changed your choice (`twinpatch stats`).
 
-## Step 7c. Guided mode
+## Step 7c. Interactive session
 
-The owner added this step on 27 December 2026. It is for people who use twinpatch for the first time. Build one part at a time:
+The owner added this step on 27 December 2026, and changed it on 28 December 2026. `twinpatch` without arguments opens a session with one prompt box. The user stays in it until `/quit` or Ctrl+C. Build one part at a time:
 
-1. `twinpatch demo`: a full race with two built-in fake agents in a temporary project. It has one permission question and one cross-test failure. Say "DEMO" on every screen, and delete the folder at the end.
-2. Home menu: `twinpatch` without arguments offers the demo, a race and the statistics. Without a real terminal, it prints the help text. All current commands stay the same.
-3. Guided race: check the computer, suggest `twinpatch.toml`, ask for the task, show what will run, start.
+1. `twinpatch demo`: a full race with two built-in fake agents in a temporary project. It has one permission question and one cross-test failure. Say "DEMO" on every screen, and delete the folder at the end. (Done.)
+2. Session: home with project, branch, last race and score, and the prompt box. Enter shows a summary, and only `r` starts a race on the existing race screen. After the race, the user is back in the prompt box, with one line about the result. Up brings back the tasks of this session. The `/` list has demo, stats, help and quit. (Built in code.)
+3. More commands after `/`: ask, agents and setup. The list filters while the user types. `/agents` changes the agents only for this session. (Built in code.)
+4. Lanes and finish: one lane for each agent (state, action, time, changed files). At the finish, the tests and the cross-tests show one by one, in less than 2 seconds. Any key skips this, and that key does nothing else. The twins show the state of each agent. (Built in code.)
+5. First start: without `twinpatch.toml`, suggest the settings and offer the demo. (Built in code.)
 
-Later: "Fix my setup", "Ask one agent" and the mouse.
+Later: the mouse, and saved settings for each user.
 
 Rules for all parts:
 
-- Every screen works at 80x24, shows at most five keys at the bottom, and has `?` for help. Never use only a color to show something.
+- Every screen works at 80x24, shows at most five keys at the bottom, and has `?` for help.
+- One accent color, and one color for each agent, the same on every screen. Never use only a color to show something. Respect `NO_COLOR`. The diff page keeps green and red for `+` and `-` lines.
+- The twins: the bracket shows the agent (`[o_o]` or `(o_o)`), and the face shows the state: ready, working, asks you, finished, failed, chosen. A twin shows only a state that the text also shows.
+- A spinner and a clock only while something works. In `twinpatch.toml`, `[screen] motion = false` turns off all movement, and `[screen] twins = false` turns off the twins.
+- Enter never starts a race. A paste never starts anything.
+- Old tasks stay in memory only, unless `[history] save_prompt` is on.
+- All current commands stay the same in scripts. Without a real terminal, `twinpatch` prints the help text.
+- Reuse the race screen. The terminal is restored after a crash.
 - Show a suggested file before you write it. Never run a suggested command before the user accepts it.
 - Only `src/demo.rs` can use ACP besides `src/agent.rs`, and only for the two stories of the demo.
-- In part 3, a race ignores a new, untracked `twinpatch.toml` in the project root, and nothing else. A changed, tracked one still blocks the race. If an agent also makes a `twinpatch.toml`, do not replace the file of the user. Show a clear message.
+- A race ignores a new, untracked `twinpatch.toml` in the project root, and nothing else. A changed, tracked one still blocks the race. If an agent also makes a `twinpatch.toml`, do not replace the file of the user. Show a clear message.
 
-**Done when** a person who never saw twinpatch finishes the demo and one real race without help.
+**Done when** a person who never saw twinpatch finishes the demo and one real race without help, and without leaving the session.
 
 ## Step 8. Release
 
@@ -138,3 +147,5 @@ Rules for all parts:
 3. Remove all "does not work yet" notes from USAGE.md, and test each command.
 4. Record a one-minute demo of a real race.
 5. Publish on GitHub and crates.io. Ask five developers to try it.
+6. Build ready binaries for Linux and macOS (x86_64 and arm64), with SHA-256 checksums, and put them on GitHub Releases. Add Windows only if all tests pass there.
+7. Publish an npm package, so that `npx twinpatch demo` works. Put each binary in its own package for each system, as optional dependencies. Do not download anything in an install script. Check first that the name `twinpatch` is free on npm.

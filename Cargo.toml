@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.88"
 description = "Give one coding task to two AI agents, compare the results, keep the better one."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Shivanshu49/twinpatch"
+exclude = [".github/", "npm/", "docs/how-it-works.excalidraw"]
 publish = false # Step 8 of ROADMAP.md decides about a release.
 
 [dependencies]

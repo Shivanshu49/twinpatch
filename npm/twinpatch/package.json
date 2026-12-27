@@ -1,0 +1,35 @@
+{
+  "name": "twinpatch",
+  "version": "0.5.0",
+  "description": "Give one coding task to two AI agents, compare the results, keep the better one.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Shivanshu49/twinpatch.git"
+  },
+  "bin": {
+    "twinpatch": "bin/twinpatch.js"
+  },
+  "files": [
+    "bin/twinpatch.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "optionalDependencies": {
+    "twinpatch-linux-x64": "0.5.0",
+    "twinpatch-linux-arm64": "0.5.0",
+    "twinpatch-darwin-x64": "0.5.0",
+    "twinpatch-darwin-arm64": "0.5.0"
+  }
+}

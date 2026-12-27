@@ -1,0 +1,20 @@
+{
+  "name": "twinpatch-linux-x64",
+  "version": "0.5.0",
+  "description": "Linux x64 binary for twinpatch.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Shivanshu49/twinpatch.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/twinpatch"
+  ],
+  "preferUnplugged": true
+}

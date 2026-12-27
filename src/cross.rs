@@ -14,6 +14,19 @@ use crate::workspace::Run;
 /// The result if nobody can see that a copied test ran.
 const NOT_CONFIRMED: &str = "pass (not confirmed)";
 
+/// One cell of the cross-test grid, for the finish screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub tests: usize,
+    pub code: usize,
+    /// Short word: "pass", "pass (not confirmed)", "fail", "not comparable" or "running".
+    pub result: String,
+    /// True when the tests failed.
+    pub failed: bool,
+    /// First failing test name, or why the comparison is not possible.
+    pub detail: String,
+}
+
 /// One row of the table: the tests of one agent on the code of one agent.
 struct Row {
     /// The positions of the two agents in the race.
@@ -196,6 +209,38 @@ impl<'a> Cross<'a> {
     /// True if all four rows have a result.
     pub fn is_finished(&self) -> bool {
         !self.rows.is_empty() && self.rows.iter().all(|row| row.result.is_some())
+    }
+
+    /// True while cross-tests are still running.
+    pub fn is_running(&self) -> bool {
+        !self.rows.is_empty() && !self.is_finished()
+    }
+
+    /// The four cells in order (A on A, A on B, B on A, B on B), for the finish screen.
+    pub fn cells(&self) -> Vec<Cell> {
+        self.rows
+            .iter()
+            .map(|row| {
+                let (result, failed, detail) = match &row.result {
+                    None => ("running".into(), false, String::new()),
+                    Some(Err(reason)) => ("not comparable".into(), false, reason.clone()),
+                    _ if row.is_not_confirmed() => (NOT_CONFIRMED.into(), false, String::new()),
+                    Some(Ok(check)) if check.passed => ("pass".into(), false, String::new()),
+                    Some(Ok(check)) => (
+                        "fail".into(),
+                        true,
+                        check.first_failure.clone().unwrap_or_default(),
+                    ),
+                };
+                Cell {
+                    tests: row.tests,
+                    code: row.code,
+                    result,
+                    failed,
+                    detail,
+                }
+            })
+            .collect()
     }
 
     /// True if the tests of one agent failed on the code of the other one.

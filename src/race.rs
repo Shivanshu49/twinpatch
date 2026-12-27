@@ -314,6 +314,7 @@ impl Task {
 /// One agent at work, in its own background task.
 pub struct Racer {
     pub name: String,
+    pub worktree: PathBuf,
     stop: watch::Sender<bool>,
     work: JoinHandle<Outcome>,
 }
@@ -329,6 +330,7 @@ impl Racer {
         });
         Self {
             name: task.name.clone(),
+            worktree: task.worktree.folder.clone(),
             stop,
             work: tokio::spawn(task.work(events, receiver)),
         }
