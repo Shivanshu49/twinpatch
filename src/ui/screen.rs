@@ -251,9 +251,17 @@ impl App {
             panel.outcome = Some(outcome);
         }
         if self.panels.iter().all(|panel| panel.outcome.is_some()) {
-            self.message =
-                "Both agents are finished. Look at the diffs (d), then apply one (a).".into();
+            self.offer("Both agents are finished.");
         }
+    }
+
+    /// Says what the user can do after the agents are finished. `news` is what just ended.
+    fn offer(&mut self, news: &str) {
+        self.message = if self.panels.iter().any(Panel::has_changes) {
+            format!("{news} Look at the diffs (d), then apply one (a).")
+        } else {
+            "Nothing to apply. Press q to quit.".into()
+        };
     }
 
     /// Remembers the new text of the decision screen.
@@ -274,9 +282,7 @@ impl App {
             self.page = Some(Page::new(CROSS, table));
         }
         if finished {
-            self.message =
-                "The cross-tests are finished (t). Look at the diffs (d), then apply one (a)."
-                    .into();
+            self.offer("The cross-tests are finished (t).");
         }
     }
 
@@ -413,11 +419,11 @@ impl App {
         match &self.page {
             Some(page) => {
                 // Such a page covers both agents, so it must say which one "a" applies.
-                let hint = if self.shows_both() {
-                    let name = &self.panels[self.focus].name;
-                    format!(" a: apply {name}  Tab: other  Esc: close ")
-                } else {
-                    " d or Esc: close ".into()
+                let panel = &self.panels[self.focus];
+                let hint = match (self.shows_both(), panel.has_changes()) {
+                    (true, true) => format!(" a: apply {}  Tab: other  Esc: close ", panel.name),
+                    (true, false) => " Tab: other  Esc: close ".into(),
+                    (false, _) => " d or Esc: close ".into(),
                 };
                 page.draw(frame, main, hint);
             }
@@ -443,6 +449,12 @@ impl App {
 }
 
 impl Panel {
+    /// True if the agent is finished and the user can apply its result.
+    fn has_changes(&self) -> bool {
+        let outcome = self.outcome.as_ref();
+        outcome.is_some_and(|outcome| !outcome.patch.files.is_empty())
+    }
+
     fn write(&mut self, text: &str) {
         self.log += text;
         if self.log.len() > LOG_SIZE {
@@ -840,6 +852,32 @@ mod tests {
         press(&mut app, KeyCode::Tab);
         assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Nothing);
         assert!(app.message.contains("no changes"));
+    }
+
+    #[test]
+    fn says_if_there_is_nothing_to_apply_at_80x24() {
+        let mut app = app();
+        app.finished(Outcome::new("claude".into()));
+        app.finished(Outcome::new("codex".into()));
+        app.decided("Tests   claude no result, codex no result");
+        for cross_tests_finished in [false, true] {
+            app.crossed("not comparable", cross_tests_finished);
+            let text = screen(&mut app, 80, 24);
+            assert!(
+                text.contains("Nothing to apply. Press q to quit."),
+                "{text}"
+            );
+            assert!(!text.contains("apply one"), "{text}");
+            assert!(!text.contains("a: apply"), "{text}");
+        }
+
+        // With one result, the page offers "a" only for the agent that has it.
+        app.finished(outcome("codex", true));
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("apply one (a)"), "{text}");
+        assert!(!text.contains("a: apply"), "{text}");
+        press(&mut app, KeyCode::Tab);
+        assert!(screen(&mut app, 80, 24).contains("a: apply codex"));
     }
 
     #[test]

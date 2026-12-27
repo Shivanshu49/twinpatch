@@ -118,8 +118,16 @@ impl Plain {
         // Finds the outcome for a typed number.
         let find = |typed: &str| outcomes.get(typed.parse::<usize>().ok()?.checked_sub(1)?);
 
+        let has_changes = outcomes.iter().any(|o| !o.patch.files.is_empty());
+        let end = if has_changes {
+            "[a] apply one   [q] keep none"
+        } else {
+            self.line("\nNothing to apply.");
+            "[q] quit"
+        };
+
         loop {
-            let question = format!("\n{show}[a] apply one   [q] keep none");
+            let question = format!("\n{show}{end}");
             match self.ask(&question).await.as_deref() {
                 // No input is possible any more, so nothing is applied.
                 None | Some("q") => {

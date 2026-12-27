@@ -330,3 +330,13 @@ fn a_git_setting_cannot_hide_a_change_of_a_submodule() {
     let status = ["-c", "diff.ignoreSubmodules=none", "status", "--porcelain"];
     assert_eq!(project.git(&status), " A a.txt\n D sub\n");
 }
+
+#[test]
+fn offers_no_apply_if_nobody_changed_a_file() {
+    let project = two_agents(&["say:hello"], &["say:hello"], "");
+    let run = project.run(&["race", "go"], "y\nq\n");
+    assert!(run.ok, "{run:?}");
+    assert!(run.out.contains("Nothing to apply."), "{run:?}");
+    assert!(!run.out.contains("apply one"), "{run:?}");
+    assert_clean(&project);
+}
