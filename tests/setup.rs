@@ -218,3 +218,57 @@ fn each_worktree_has_its_own_port() {
         assert!(ports.iter().any(says), "{agent}: {run:?}");
     }
 }
+
+#[test]
+fn a_read_only_folder_is_also_deleted_at_the_end() {
+    let project = project(&["write:a.txt=1"], &["write:b.txt=1"], SETTINGS);
+    project.program("cp", GOOD_CP);
+    let folder = project.root.join("web/deps/fixed");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("x"), "1").unwrap();
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(&folder, mode(0o555)).unwrap();
+    let run = project.run(&["race", "--no-cross", "go"], "y\nq\n");
+    std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+    assert!(run.ok, "{run:?}");
+    assert_clean(&project);
+}
+
+#[test]
+fn a_link_in_the_place_of_a_copy_is_not_followed() {
+    let outside = Project::new();
+    let target = outside.root.join("new");
+    let link = format!("link:web/deps={}", target.display());
+    let project = project(
+        &["write:tests/a.txt=1"],
+        &["delete-folder:web/deps", &link],
+        "copy = ['web/deps/']\ncheck = 'ls tests; true'\n",
+    );
+    project.write(".gitignore", "deps/\n");
+    project.commit();
+    project.program("cp", GOOD_CP);
+    let run = project.run(&["race", "go"], "y\nq\n");
+    assert!(run.out.contains("a tests on b"), "{run:?}");
+    assert!(!target.exists(), "{run:?}");
+    assert_clean(&project);
+}
+
+#[test]
+fn a_strange_folder_name_cannot_change_the_terminal() {
+    let project = project(&["write:a.txt=1"], &["write:b.txt=1"], SETTINGS);
+    let folder = project.root.join("web/deps/\u{1b}[31mstrange");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    // twinpatch cannot read this folder, so its name is in the warning.
+    std::fs::set_permissions(&folder, mode(0o000)).unwrap();
+    for cp in [
+        GOOD_CP,
+        "case \"$*\" in *deps*) printf 'cp: \\033[31mstrange\\n'; exit 1;; esac",
+    ] {
+        project.program("cp", cp);
+        let run = race(&project);
+        assert!(run.out.contains("[31mstrange"), "{run:?}");
+        assert!(!run.out.contains('\u{1b}'), "{run:?}");
+        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+    }
+}

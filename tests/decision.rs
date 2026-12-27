@@ -146,3 +146,41 @@ fn an_agent_without_a_result_has_no_decision() {
     let text = decide(&project);
     has(&text, &["b no result", "Only a", "a.txt"]);
 }
+
+#[test]
+fn a_file_name_with_other_letters_hides_nothing() {
+    let project = project(
+        &[
+            "write:tests/é_test.py=@pytest.mark.skip\\n",
+            "write:a.txt=1",
+        ],
+        &["write:b.txt=1"],
+        "",
+    );
+    let text = decide(&project);
+    has(&text, &["skipped test: tests/é_test.py"]);
+}
+
+#[test]
+fn many_dependency_files_do_not_block_the_screen() {
+    let project = project(&["many:300"], &["write:b.txt=1"], "");
+    // Each read starts git two times, so twinpatch reads only the first files.
+    project.program(
+        "git",
+        "echo \"$*\" >>\"$HOME/git-calls\"; PATH=\"$REAL\" exec git \"$@\"",
+    );
+    let text = decide(&project);
+    has(
+        &text,
+        &[
+            "new dependency: zod (m/1/package.json)",
+            "changed dependency file: m/",
+        ],
+    );
+    let calls = std::fs::read_to_string(project.base.join("git-calls")).unwrap();
+    let reads = calls
+        .lines()
+        .filter(|call| call.contains("cat-file"))
+        .count();
+    assert!(reads <= 100, "{reads}");
+}

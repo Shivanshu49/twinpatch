@@ -230,6 +230,14 @@ impl Turn {
                 std::fs::remove_file(self.state.folder.join(value)).unwrap();
                 Ok(())
             }
+            // Writes many package.json files, like an `npm install` that git does not ignore.
+            "many" => {
+                for number in 1..=value.parse::<u32>().unwrap() {
+                    let content = r#"{"dependencies":{"zod":"1"}}"#;
+                    self.write(&format!("m/{number}/package.json={content}"))?;
+                }
+                Ok(())
+            }
             "delete-folder" => {
                 std::fs::remove_dir_all(self.state.folder.join(value)).unwrap();
                 Ok(())

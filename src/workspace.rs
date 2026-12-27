@@ -121,6 +121,28 @@ impl Project {
     }
 }
 
+/// Deletes a folder that twinpatch made. It also deletes folders inside that are read-only, for
+/// example copies of installed packages. It never follows a link.
+pub fn delete_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
+        result => return result,
+    }
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            // `file_type` looks at a link itself, so a link to a folder is not a folder here.
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    std::fs::remove_dir_all(folder)
+}
+
 /// Makes a folder that other users of this computer cannot read.
 pub fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -408,6 +430,8 @@ impl Patch {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--submodule=short",
+            "--ignore-submodules=none",
             "--src-prefix=a/",
             "--dst-prefix=b/",
         ];
@@ -525,7 +549,7 @@ fn delete_run(folder: &Path) -> Result<(), String> {
         // `file_type` does not follow links, so a link to another folder is not deleted here.
         if entry.file_type().map_err(failed)?.is_dir() {
             let worktree = entry.path();
-            std::fs::remove_dir_all(&worktree).map_err(failed)?;
+            delete_folder(&worktree).map_err(failed)?;
             if has_project && entry.file_name() != TRIAL {
                 // The files are gone already. This removes what git remembers about them.
                 let arguments = ["worktree", "remove", "--force"].map(OsStr::new);

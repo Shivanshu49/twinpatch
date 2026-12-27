@@ -1,6 +1,6 @@
 # Progress
 
-Branch `build/v0.5`. Everything here was tested only with the fake agent, never with a real one.
+Branch `build/v0.5`. Everything here was tested only with the fake agent, never with a real one. The next step is [REAL-TEST.md](REAL-TEST.md).
 
 | Step | Status |
 |---|---|
@@ -136,6 +136,18 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 - **Version 2 has the changes of both agents.** Its time and cost in the table are only for the review, and a line under the table says so.
 - **Review mode has only plain text,** like team mode. The terminal screen shows two agents that work at the same time, and here they work one after the other.
 - **A review is not in the history.** The win rate counts races, and a review has no two competing results.
+
+### v0.5: problems that the last review found
+
+Each of these has a test that failed before the fix.
+
+- **A skipped test was missed** if the file name had a letter like "é". git writes such names in a different form.
+- **The removal of a submodule was missing in the applied result** if the git settings had `diff.submodule = log`. This problem was older than v0.5.
+- **A worktree stayed on the disk** if a copied folder had read-only folders in it.
+- **Hundreds of new `package.json` files could block the screen.** twinpatch now reads the names in the first 20 dependency files of each agent. For the others it only says that they changed.
+- **If there was no setup command, a warning still said that the setup runs.**
+- **The warning about a folder that cannot be read named the wrong folder.**
+- **One old test could wait forever,** because it did not read the output of twinpatch while it waited. Linux can give a pipe only 4 KB of space. The test now reads the output. Its checks are the same.
 
 ## Open problems
 

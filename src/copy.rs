@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::agent::one_line;
+
 /// The command that copies a file or a folder. It fails if the disk has no copy-on-write.
 /// "-P" copies a link as a link. There is no option that keeps or makes hard links.
 pub fn command(from: &Path, to: &Path) -> Result<Vec<String>, String> {
@@ -25,8 +27,10 @@ pub fn command(from: &Path, to: &Path) -> Result<Vec<String>, String> {
 pub fn check(project: &Path, worktree: &Path, folder: &str) -> Result<(PathBuf, PathBuf), String> {
     let real = |path: &Path| path.canonicalize().map_err(|error| error.to_string());
     let (project, worktree) = (real(project)?, real(worktree)?);
+    // This removes a "/" at the end. With it, the system would follow a link in this place.
+    let folder: PathBuf = Path::new(folder).components().collect();
 
-    let from = project.join(folder);
+    let from = project.join(&folder);
     let found = real(&from)?;
     // `canonicalize` follows links. If the result is different, there is a link in the path.
     if found != from || !from.is_dir() {
@@ -48,9 +52,10 @@ pub fn check(project: &Path, worktree: &Path, folder: &str) -> Result<(PathBuf, 
 /// In the copy, each link must stay inside the worktree. So it must be relative, and in the
 /// project it must not lead out of the project.
 fn check_links(project: &Path, folder: &Path) -> Result<(), String> {
-    let failed = |error: std::io::Error| format!("cannot read {}: {error}", folder.display());
     let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {
+        let failed =
+            |error: std::io::Error| one_line(&format!("cannot read {}: {error}", folder.display()));
         for entry in std::fs::read_dir(&folder).map_err(failed)? {
             let entry = entry.map_err(failed)?;
             // This looks at a link itself, not at its target.
@@ -65,7 +70,7 @@ fn check_links(project: &Path, folder: &Path) -> Result<(), String> {
                     .is_ok_and(|end| end.starts_with(project));
                 if target.is_absolute() || !inside {
                     let name = path.strip_prefix(project).unwrap_or(&path);
-                    let name = crate::agent::one_line(&name.to_string_lossy());
+                    let name = one_line(&name.to_string_lossy());
                     return Err(format!("the link {name} leads out of the project"));
                 }
             }

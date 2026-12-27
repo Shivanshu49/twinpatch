@@ -12,7 +12,7 @@ use crate::config::{self, Config};
 use crate::copy;
 use crate::decide::needs_install;
 use crate::ui::duration;
-use crate::workspace::{Patch, Run, Worktree};
+use crate::workspace::{Patch, Run, Worktree, delete_folder};
 
 /// Everything that one agent needs for its work.
 pub struct Task {
@@ -244,7 +244,7 @@ impl Task {
                 // The setup must not find a part of a copy. `check` made sure that these folders
                 // were not there before, so twinpatch made them.
                 for copy in copies.iter().filter(|copy| copy.exists()) {
-                    std::fs::remove_dir_all(copy)
+                    delete_folder(copy)
                         .map_err(|error| format!("cannot delete {}: {error}", copy.display()))?;
                 }
                 return Ok(Err(format!("cannot copy {folder}: {reason}")));

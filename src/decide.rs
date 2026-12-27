@@ -18,6 +18,9 @@ pub const TITLE: &str = "What is different";
 /// How many names one line shows. The diff has all of them.
 const NAMES: usize = 5;
 
+/// How many dependency files twinpatch reads for each agent.
+const READS: u32 = 20;
+
 /// A diff with this number of changed lines is "very large".
 const LARGE: u64 = 1000;
 
@@ -90,12 +93,19 @@ fn risks(run: &Run, patch: &Patch) -> Vec<String> {
         "very large diff",
     ];
     let mut found: Vec<(&str, String)> = Vec::new();
+    let mut reads = 0;
     let kept: BTreeSet<&str> = patch.kept.iter().map(String::as_str).collect();
     for file in &patch.files {
         let name = file.rsplit('/').next().unwrap_or_default();
         let mut kind = file_kind(file);
         if is_dependency_file(name) {
-            let names = |tree: &str| dependencies(name, &run.read(tree, file));
+            // ponytail: each read starts git, so many files would block the screen. The rest is
+            // only "changed". If this is not enough, read all files with one `git cat-file --batch`.
+            reads += 1;
+            let names = |tree: &str| {
+                let content = (reads <= READS).then(|| run.read(tree, file))?;
+                dependencies(name, &content)
+            };
             match (names(&run.base), names(&patch.tree)) {
                 (Some(old), Some(new)) => {
                     for dependency in new.difference(&old) {
@@ -111,7 +121,7 @@ fn risks(run: &Run, patch: &Patch) -> Vec<String> {
             found.push(("deleted test file", file.clone()));
         }
     }
-    for change in changes(&patch.text) {
+    for change in changes(&patch.text, &patch.files) {
         let is_rust = change.file.ends_with(".rs");
         let is_deleted = !kept.contains(change.file);
         if is_deleted || !(is_rust || is_test_file(change.file)) {
@@ -157,16 +167,16 @@ impl Change<'_> {
     }
 }
 
-/// Splits the text of a diff into files. A file with a very unusual name is left out.
-fn changes(diff: &str) -> Vec<Change<'_>> {
+/// Splits the text of a diff into files. git has the same order in the diff and in `files`.
+/// The names in the text are not used, because git writes some of them in a different form.
+fn changes<'a>(diff: &'a str, files: &'a [String]) -> Vec<Change<'a>> {
     let mut all: Vec<Change> = Vec::new();
     let mut in_code = false;
     for line in diff.lines() {
-        if let Some(names) = line.strip_prefix("diff --git a/") {
-            // Both names are the same, and " b/" is between them.
-            let file = names.get(..names.len().saturating_sub(3) / 2);
+        // A line of code always starts with "+", "-" or a space.
+        if line.starts_with("diff --git ") {
             all.push(Change {
-                file: file.unwrap_or_default(),
+                file: files.get(all.len()).map_or("", String::as_str),
                 added: Vec::new(),
                 removed: Vec::new(),
             });
@@ -412,6 +422,9 @@ mod tests {
         assert_eq!(dependencies("package.json", "{broken"), None);
         assert_eq!(dependencies("Cargo.toml", "= broken"), None);
         assert_eq!(dependencies("pom.xml", "<x/>"), None);
+        // An agent can write a file that is made to crash a reader.
+        let deep = format!("[{}a]\nx=1", "a.".repeat(2_000_000));
+        dependencies("Cargo.toml", &deep);
     }
 
     #[test]
@@ -439,13 +452,14 @@ mod tests {
         let diff = "diff --git a/src/a b.rs b/src/a b.rs\n--- a/src/a b.rs\n+++ b/src/a b.rs\n\
                     @@ -1,2 +1 @@\n--- one\n+two\n context\n\
                     diff --git a/x b/x\nBinary files differ\n";
-        let changes = changes(diff);
+        let files = ["src/a b.rs", "x"].map(String::from);
+        let changes = changes(diff, &files);
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].file, "src/a b.rs");
         assert_eq!(changes[0].removed, ["-- one"]);
         assert_eq!(changes[0].added, ["two"]);
         assert!(changes[1].file == "x" && changes[1].added.is_empty());
-        assert!(super::changes("diff --git a/").len() == 1);
+        assert_eq!(super::changes("diff --git a/", &[])[0].file, "");
     }
 
     #[test]
