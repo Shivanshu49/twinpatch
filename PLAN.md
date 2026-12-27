@@ -78,6 +78,7 @@ src/
   check.rs       runs your check command with a time limit
   race.rs        runs the full race
   cross.rs       runs the tests of each agent on the code of the other one
+  decide.rs      finds what is different between the results, and what could be a risk
   team.rs        runs a planner, workers and a reviewer (from v0.4)
   store.rs       saves history
   process.rs     starts programs so that none stays open after a crash
@@ -87,6 +88,7 @@ examples/
 tests/
   race.rs        full test with two fake agents
   cross.rs       full test of the cross-tests with fake agents
+  decision.rs    test of the decision screen in plain text
   team.rs        full test of team mode with fake agents
 ```
 

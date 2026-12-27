@@ -81,7 +81,7 @@ impl Outcome {
     }
 
     /// The result of the check in a few words.
-    fn tests(&self) -> String {
+    pub fn tests(&self) -> String {
         match (&self.error, &self.check) {
             (Some(_), _) => "no result".into(),
             (None, Some(check)) => check.result.clone(),

@@ -203,6 +203,26 @@ impl<'a> Cross<'a> {
         self.rows.iter().any(|row| row.failure().is_some())
     }
 
+    /// One line for each failure in a mixed row, for the decision screen.
+    pub fn differences(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for row in &self.rows {
+            if let Some(check) = row.failure() {
+                let name = check.first_failure.as_deref().unwrap_or("no test name");
+                let hint = if misses_a_name(&check.output) {
+                    " (may be a different name)"
+                } else {
+                    ""
+                };
+                lines.push(format!("{}: {}, {name}{hint}", row.title, check.result));
+            }
+        }
+        if !self.rows.is_empty() && !self.is_finished() {
+            lines.push("not finished yet".into());
+        }
+        lines
+    }
+
     /// The table for the user. It is empty if there are no cross-tests.
     pub fn table(&self) -> String {
         if self.rows.is_empty() {
@@ -268,7 +288,7 @@ fn test_files(outcome: &Outcome) -> Vec<&str> {
 }
 
 /// Finds test files by their path. This is a guess, but it needs no settings.
-fn is_test_file(path: &str) -> bool {
+pub fn is_test_file(path: &str) -> bool {
     let mut folders: Vec<&str> = path.split('/').collect();
     let name = folders.pop().unwrap_or_default();
     // A Rust file in src/ is a part of the code: it runs only if another file names it.

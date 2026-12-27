@@ -12,6 +12,7 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 | 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
 | 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
 | v0.5, 1: small fixes | Done with the fake agent |
+| v0.5, 2: decision screen | Done with the fake agent |
 
 ## Decisions
 
@@ -98,6 +99,15 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 - **"Invalid API key" gives a warning or an error that names the variable.** Some agents send an error. Others write a short text and stop normally. twinpatch cannot be sure about a text, so there it is only a warning.
 - **twinpatch hides text that looks like a key** (`sk-...` with a number) in answers and errors of agents. If an agent sends a key in two parts, twinpatch does not see it.
 - **A cross-test that passed is "pass (not confirmed)" if the output does not name a copied test file.** The history saves the same words.
+
+### v0.5, 2: decision screen
+
+- **The table with time, files, lines and cost stays.** The new part comes after it, directly above the menu. In the terminal screen it is a page that opens by itself when both agents are finished.
+- **The risks come from file names and changed lines,** without an AI and without a new dependency. For `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod` and `requirements*.txt`, twinpatch reads the names of the packages. For other files of this kind, for example `pom.xml`, it only says that the file changed.
+- **A new version of a package is not a new dependency.** The file is then shown as "config".
+- **"Fewer tests" counts lines that start a test,** for example `#[test]`, `def test_` or `it(`. If tests move to another file, you see it too.
+- **"Very large" is 1000 changed lines or more.** Lock files count too.
+- **`a` works on this page too.** The page says which agent it applies, because it covers both panels.
 
 ## Open problems
 

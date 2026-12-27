@@ -4,6 +4,7 @@ mod agent;
 mod check;
 mod config;
 mod cross;
+mod decide;
 mod process;
 mod race;
 mod store;
@@ -335,6 +336,9 @@ async fn compare(
     if !table.is_empty() {
         screen.line(&format!("\n{}", table.trim_end()));
     }
+    let results: Vec<&Outcome> = outcomes.iter().collect();
+    let summary = decide::summary(cross.run, &results, Some(cross));
+    screen.line(&format!("\n{}\n{}", decide::TITLE, summary.trim_end()));
     tokio::select! {
         result = screen.choose(project, cross.run, outcomes) => result,
         () = agent::stopped(stop) => Err("stopped".into()),

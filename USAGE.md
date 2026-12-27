@@ -71,6 +71,24 @@ Cost          $0.42           not reported
 [1] show claude diff   [2] show codex diff   [a] apply one   [q] keep none
 ```
 
+Above the menu, twinpatch shows only what is different. Example, with invented results:
+
+```text
+What is different
+Tests           claude pass, codex fail (2)
+Cross-tests     claude tests on codex: fail (1), orders > rejects limit 0
+Only claude     src/orders/page.ts, tests/page.test.ts
+Only codex      package-lock.json, src/orders/orders.ts
+Risk of claude  new dependency: zod (package.json)
+Risk of codex   deleted test file: tests/old.test.ts
+                lock file: package-lock.json
+```
+
+- "Only claude" are the files that only claude changed. A long list is cut. The diff has all files.
+- A risk is a place to look at, not a mistake. twinpatch knows: new dependency, changed dependency file, deleted test file, fewer tests, skipped test, CI, lock file, config, and a very large diff (1000 lines or more).
+- The risks are a guess from file names and changed lines. "No risk was found" is not a promise.
+- You see a full diff only if you ask for it.
+
 After you apply a result, read it with `git diff`. Then commit it yourself.
 
 To put it away instead, use `git add -A` and then `git stash`. Without `git add -A`, git refuses to stash the new files.
@@ -109,6 +127,7 @@ If a cross-test failed and you apply a result, twinpatch asks if the cross-tests
 |---|---|
 | `Tab` | Go to the other agent |
 | `y` / `n` | Allow or reject a permission question |
+| `c` | Compare: show only what is different. It opens by itself when both agents are finished |
 | `d` | Show the diff |
 | `t` | Show the cross-tests |
 | `a` | Apply this result, when no agent is working any more. This also stops the cross-tests |
