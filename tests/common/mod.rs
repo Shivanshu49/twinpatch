@@ -91,7 +91,13 @@ impl Project {
 
     /// Keeps the tests away from the real home folder and the real git settings.
     fn environment<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        // Programs from `program` come before the real ones.
+        let path = std::env::var("PATH").unwrap();
         command
+            .env(
+                "PATH",
+                format!("{}:{path}", self.base.join("bin").display()),
+            )
             .current_dir(&self.root)
             .env("HOME", &self.base)
             .env("XDG_CACHE_HOME", self.cache())
@@ -104,10 +110,15 @@ impl Project {
 
     /// Makes a small program that twinpatch starts as the text editor.
     pub fn editor(&self, script: &str) {
-        let path = self.base.join("editor");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(path, mode).unwrap();
+        write_program(&self.base.join("editor"), script);
+    }
+
+    /// Makes a small program that replaces a real one, for example `cp`. In the script, `$REAL`
+    /// is the path of the real programs.
+    pub fn program(&self, name: &str, script: &str) {
+        std::fs::create_dir_all(self.base.join("bin")).unwrap();
+        let script = format!("REAL=\"${{PATH#*:}}\"\n{script}");
+        write_program(&self.base.join("bin").join(name), &script);
     }
 
     pub fn cache(&self) -> PathBuf {
@@ -132,6 +143,12 @@ impl Project {
         drop(stdin);
         finish(child)
     }
+}
+
+fn write_program(path: &Path, script: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(path, mode).unwrap();
 }
 
 impl Drop for Project {

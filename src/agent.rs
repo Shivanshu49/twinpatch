@@ -93,6 +93,8 @@ pub struct Job {
     pub read_only: bool,
     pub run: String,
     pub folder: PathBuf,
+    /// A free port, for the variable PORT.
+    pub port: u16,
     pub prompt: String,
     pub limit: Duration,
 }
@@ -127,7 +129,7 @@ pub const SIGN_IN_HELP: &str = "Claude Code: `claude auth status` and `claude au
 /// `report` also has content if the agent fails.
 pub async fn run(job: Job, events: Events, stop: Stop, report: &mut Report) -> Result<(), String> {
     let command = split_command(&job.command)?;
-    let (program, arguments) = process::guarded(&job.run, &job.folder, &command)?;
+    let (program, arguments) = process::guarded(&job.run, &job.folder, job.port, &command)?;
     let agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
 
     let (name, limit) = (job.name.clone(), job.limit);

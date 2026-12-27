@@ -8,7 +8,9 @@ use tokio::task::JoinHandle;
 
 use crate::agent::{self, Cost, Event, Events, Stop};
 use crate::check::{self, Check};
-use crate::config::Config;
+use crate::config::{self, Config};
+use crate::copy;
+use crate::decide::needs_install;
 use crate::ui::duration;
 use crate::workspace::{Patch, Run, Worktree};
 
@@ -21,12 +23,17 @@ pub struct Task {
     /// The agent must not change files. All its permission questions get a "no".
     pub read_only: bool,
     pub setup: Option<Vec<String>>,
+    /// Folders to copy from the project instead of the setup.
+    pub copy: Vec<String>,
     pub check: Option<Vec<String>>,
     /// Run the check also if the agent changed nothing.
     pub check_always: bool,
     /// Do not start an agent. Run only setup and check, on files that are already there.
     no_agent: bool,
     command: String,
+    /// The folder of the project, and its commit when the run started.
+    project: PathBuf,
+    base: String,
     run: String,
     worktree: Worktree,
     log: PathBuf,
@@ -107,10 +114,13 @@ impl Task {
             model: None,
             read_only: false,
             setup: config.project.setup.as_deref().map(check::shell),
+            copy: config.project.copy.clone(),
             check: config.project.check.as_deref().map(check::shell),
             check_always: false,
             no_agent: false,
             command: config.agent(agent)?.command.clone(),
+            project: run.project.clone(),
+            base: run.base.clone(),
             run: run.id.clone(),
             worktree: run.worktree(name, commit)?,
             log: run.folder.join(format!("{name}.log")),
@@ -163,29 +173,104 @@ impl Task {
         let _ = events.send((self.name.clone(), event)).await;
     }
 
-    /// Runs the setup command, if there is one. After a success it does not run again.
+    /// Copies the folders with dependencies, or runs the setup command if that is not possible.
+    /// After a success it does not run again.
     pub async fn run_setup(&mut self, events: &Events, stop: &Stop) -> Result<(), String> {
-        let Some(setup) = &self.setup else {
+        if self.setup.is_none() && self.copy.is_empty() {
             return Ok(());
-        };
-        self.stage(events, "setup").await;
-        let folder = &self.worktree.folder;
-        let result = check::run(
-            &self.run,
-            folder,
-            setup,
-            &self.log,
-            self.limit,
-            stop.clone(),
-        )
-        .await?;
-        if !result.passed {
-            return Err(format!("setup: {}\n{}", result.result, result.output));
+        }
+        let copied = !self.copy.is_empty()
+            && !self.needs_install()?
+            && match self.copy_folders(events, stop).await? {
+                Ok(()) => true,
+                Err(reason) => {
+                    let next = match self.setup {
+                        Some(_) => "So the normal setup runs",
+                        None => "And there is no setup command, so the folders are missing",
+                    };
+                    let text = format!("{reason}. {next}");
+                    let _ = events.send((self.name.clone(), Event::Warning(text))).await;
+                    false
+                }
+            };
+        if !copied && let Some(setup) = &self.setup {
+            self.stage(events, "setup").await;
+            let result = self.run_command(setup, self.limit, stop).await?;
+            if !result.passed {
+                return Err(format!("setup: {}\n{}", result.result, result.output));
+            }
         }
         self.worktree.mark_start()?;
         // Only now, so that a retry repeats a setup that failed.
         self.setup = None;
+        self.copy.clear();
         Ok(())
+    }
+
+    /// True if the code here needs other packages than the project of the user has. Then a copy
+    /// would be wrong. Without a setup command, an old copy is still better than nothing.
+    fn needs_install(&self) -> Result<bool, String> {
+        let files = self.worktree.changed_files(&self.base)?;
+        Ok(self.setup.is_some() && files.iter().any(|file| needs_install(file)))
+    }
+
+    /// Copies all folders, or none. The inner error says why the normal setup must run.
+    /// The outer error means that the worktree cannot be used.
+    async fn copy_folders(
+        &self,
+        events: &Events,
+        stop: &Stop,
+    ) -> Result<Result<(), String>, String> {
+        self.stage(events, "copy").await;
+        // First try one small file. With a large folder, each file would give an error.
+        let probe = self.log.with_extension("probe");
+        let command = copy::command(&self.project.join(config::FILE), &probe)?;
+        if !self.run_command(&command, self.limit, stop).await?.passed {
+            return Ok(Err("this disk cannot make copy-on-write copies".into()));
+        }
+        let mut copies: Vec<PathBuf> = Vec::new();
+        for folder in &self.copy {
+            let result = match copy::check(&self.project, &self.worktree.folder, folder) {
+                Ok((from, to)) => {
+                    let command = copy::command(&from, &to)?;
+                    copies.push(to);
+                    let result = self.run_command(&command, self.limit, stop).await?;
+                    let last = result.output.lines().last().unwrap_or_default().to_string();
+                    if result.passed { Ok(()) } else { Err(last) }
+                }
+                Err(reason) => Err(reason),
+            };
+            if let Err(reason) = result {
+                // The setup must not find a part of a copy. `check` made sure that these folders
+                // were not there before, so twinpatch made them.
+                for copy in copies.iter().filter(|copy| copy.exists()) {
+                    std::fs::remove_dir_all(copy)
+                        .map_err(|error| format!("cannot delete {}: {error}", copy.display()))?;
+                }
+                return Ok(Err(format!("cannot copy {folder}: {reason}")));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Runs a command in the worktree. The output goes to the log of this task.
+    async fn run_command(
+        &self,
+        command: &[String],
+        limit: Duration,
+        stop: &Stop,
+    ) -> Result<Check, String> {
+        let worktree = &self.worktree;
+        check::run(
+            &self.run,
+            &worktree.folder,
+            worktree.port,
+            command,
+            &self.log,
+            limit,
+            stop.clone(),
+        )
+        .await
     }
 
     pub async fn run_agent(
@@ -202,6 +287,7 @@ impl Task {
             read_only: self.read_only,
             run: self.run.clone(),
             folder: self.worktree.folder.clone(),
+            port: self.worktree.port,
             prompt: self.prompt.clone(),
             limit: self.limit,
         };
@@ -220,17 +306,8 @@ impl Task {
             return Ok(None);
         };
         self.stage(events, "check").await;
-        let folder = &self.worktree.folder;
-        check::run(
-            &self.run,
-            folder,
-            check,
-            &self.log,
-            self.check_limit,
-            stop.clone(),
-        )
-        .await
-        .map(Some)
+        let result = self.run_command(check, self.check_limit, stop).await?;
+        Ok(Some(result))
     }
 }
 

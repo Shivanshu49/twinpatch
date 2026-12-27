@@ -448,6 +448,7 @@ impl Team<'_> {
         let mut task = self.task(PLANNER, PLANNER, &self.run.base, prompt)?;
         task.read_only = true;
         task.setup = None;
+        task.copy.clear();
         task.check = None;
         Ok(task.work(self.events.clone(), self.stop.clone()).await)
     }

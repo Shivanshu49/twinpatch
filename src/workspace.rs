@@ -184,6 +184,7 @@ impl Run {
         let git_folder = git_line(&folder, &["rev-parse", "--absolute-git-dir"])?;
         let mut worktree = Worktree {
             folder,
+            port: process::free_port()?,
             git_folder,
             start: String::new(),
         };
@@ -291,6 +292,8 @@ impl Drop for Run {
 
 pub struct Worktree {
     pub folder: PathBuf,
+    /// A free port for the programs in this worktree.
+    pub port: u16,
     git_folder: String,
     /// The state of all files before the agent starts, as a git "tree".
     start: String,
@@ -317,6 +320,14 @@ impl Worktree {
         let patch =
             Patch::read(|arguments| self.git(&[arguments, &[&self.start, &tree]].concat()))?;
         Ok(Patch { tree, ..patch })
+    }
+
+    /// The files that are different from `commit` now.
+    pub fn changed_files(&self, commit: &str) -> Result<Vec<String>, String> {
+        let tree = self.save()?;
+        let files = ["diff", "--name-only", "--no-renames", "-z", commit, &tree];
+        let files = String::from_utf8_lossy(&self.git(&files)?).into_owned();
+        Ok(files.split_terminator('\0').map(String::from).collect())
     }
 
     /// Makes the files here the same as in the tree `code`. Then it copies the files `tests` from

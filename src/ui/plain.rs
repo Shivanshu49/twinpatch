@@ -69,6 +69,12 @@ impl Plain {
             }
         }
         let project = &config.project;
+        if !project.copy.is_empty() {
+            let folders = project.copy.join(", ");
+            self.line(&format!(
+                "  copy: {folders} (instead of the setup, if the disk can do it)"
+            ));
+        }
         for (name, command) in [("setup", &project.setup), ("check", &project.check)] {
             let command = clean(command.as_deref().unwrap_or("not set"));
             self.line(&format!("  {name}: {command}"));

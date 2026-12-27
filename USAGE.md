@@ -40,6 +40,30 @@ twinpatch runs the commands in this file. In a project from someone else, read t
 
 `timeout_minutes` also counts the time in which an agent waits for your answer.
 
+### Fast setup
+
+If the setup is slow, name the folders with your installed packages:
+
+```toml
+[project]
+setup = "npm ci"
+copy = ["node_modules"]     # "web/node_modules" works too
+```
+
+Then twinpatch copies these folders from your project into each worktree, and the setup does not run. A copy is fast, because the disk shares the data until someone changes it ("copy-on-write"). An agent that changes a copy never changes your real files. twinpatch makes no hard links and no links to your folders.
+
+The normal setup runs if:
+
+- your disk has no copy-on-write. Btrfs has it, and XFS often has it. Ext4 and macOS do not work here. Your project and `~/.cache` must be on the same disk.
+- a folder is missing, is a link, is already in the worktree, or has a link that leads out of the project
+- a cross-test or a team task starts from code with a changed dependency file or lock file
+
+If you use `copy`, keep your installed packages up to date. twinpatch does not check this. If the setup does more than install packages, for example make a database, do not use `copy`.
+
+### A port for each worktree
+
+Each worktree has its own free port in the variable `PORT`. Your setup, your check and the agent get the same number. Use it in your tests, so that two servers do not use the same port. Example: `check = "npm test -- --port $PORT"`.
+
 ## Try one agent (v0.1)
 
 ```bash

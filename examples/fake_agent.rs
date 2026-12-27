@@ -190,6 +190,7 @@ impl Turn {
                 Ok(())
             }
             "signed-out" => Ok(()),
+            "env" => self.say(&format!("{value}={:?}\n", std::env::var(value).ok())),
             "say-file" => self.say(&std::fs::read_to_string(value).unwrap()),
             "model" => self.say(&format!("model={}", self.state.model)),
             // Says if a text is in the prompt. The word "do:expect:..." itself does not count.
@@ -227,6 +228,10 @@ impl Turn {
             }
             "delete" => {
                 std::fs::remove_file(self.state.folder.join(value)).unwrap();
+                Ok(())
+            }
+            "delete-folder" => {
+                std::fs::remove_dir_all(self.state.folder.join(value)).unwrap();
                 Ok(())
             }
             "link" => {

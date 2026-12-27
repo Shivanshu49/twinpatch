@@ -267,6 +267,12 @@ fn file_kind(file: &str) -> Option<&'static str> {
     is_config.then_some("config")
 }
 
+/// True if a change in this file means that other packages must be installed.
+pub fn needs_install(file: &str) -> bool {
+    is_dependency_file(file.rsplit('/').next().unwrap_or_default())
+        || file_kind(file) == Some("lock file")
+}
+
 fn is_dependency_file(name: &str) -> bool {
     const FILES: [&str; 15] = [
         "package.json",

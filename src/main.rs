@@ -3,6 +3,7 @@
 mod agent;
 mod check;
 mod config;
+mod copy;
 mod cross;
 mod decide;
 mod process;
@@ -73,6 +74,9 @@ enum Command {
         run: String,
         #[arg(long)]
         folder: PathBuf,
+        /// The program gets this number in the variable PORT
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -84,9 +88,10 @@ async fn main() -> ExitCode {
         Command::Guard {
             parent,
             folder,
+            port,
             command,
             run: _, // Only visible in the process list, so that a run can be found there.
-        } => return process::guard(parent, &folder, &command).await,
+        } => return process::guard(parent, &folder, port, &command).await,
         Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Race {

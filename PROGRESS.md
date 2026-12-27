@@ -13,6 +13,7 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 | 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
 | v0.5, 1: small fixes | Done with the fake agent |
 | v0.5, 2: decision screen | Done with the fake agent |
+| v0.5, 3: fast setup and ports | Done with the fake agent. Copy-on-write tested by hand on Btrfs |
 
 ## Decisions
 
@@ -108,6 +109,16 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 - **"Fewer tests" counts lines that start a test,** for example `#[test]`, `def test_` or `it(`. If tests move to another file, you see it too.
 - **"Very large" is 1000 changed lines or more.** Lock files count too.
 - **`a` works on this page too.** The page says which agent it applies, because it covers both panels.
+
+### v0.5, 3: fast setup and ports
+
+- **twinpatch uses the program `cp` with `--reflink=always`.** This fails if the disk has no copy-on-write, so there is never a slow normal copy. Rust has no function for this without a new dependency or `unsafe` code.
+- **On macOS the normal setup always runs,** because its `cp` has other options. Nobody tested this.
+- **If a copy works, the setup does not run at all.** If one of the folders cannot be copied, twinpatch deletes the copies in the worktree and runs the normal setup.
+- **A link in a folder is copied as a link.** If one link is absolute or leads out of the project, twinpatch does not copy the folder. With such a link, an agent could change files outside its worktree.
+- **The automatic tests use a small program in place of `cp`,** so that they work on every disk. By hand, on Btrfs: 20,000 files and 200 MB, two worktrees, 1.5 seconds for the full race with fake agents. A change in a copy did not change the real file.
+- **A port is free when twinpatch picks it.** Another program can take it before your server starts. This is rare.
+- **`PORT` replaces a `PORT` from your terminal** for the programs in a worktree.
 
 ## Open problems
 

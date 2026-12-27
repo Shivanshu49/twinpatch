@@ -38,18 +38,19 @@ pub fn shell(command: &str) -> Vec<String> {
     ["sh", "-c", command].map(String::from).to_vec()
 }
 
-/// Runs a command in `folder`. The output goes to the file `log`.
+/// Runs a command in `folder`, with `port` in the variable PORT. The output goes to the file `log`.
 /// It returns an error if the command cannot run, or if the user stopped it.
 pub async fn run(
     run: &str,
     folder: &Path,
+    port: u16,
     command: &[String],
     log: &Path,
     limit: Duration,
     stop: Stop,
 ) -> Result<Check, String> {
     let failed = |error: std::io::Error| format!("cannot run {command:?}: {error}");
-    let (program, arguments) = process::guarded(run, folder, command)?;
+    let (program, arguments) = process::guarded(run, folder, port, command)?;
     let output = File::create(log).map_err(failed)?;
     let mut child = Command::new(program)
         .args(arguments)
