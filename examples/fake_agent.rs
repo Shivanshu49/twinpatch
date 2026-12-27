@@ -107,6 +107,10 @@ async fn main() -> Result<()> {
                     state,
                     prompt: request.prompt.iter().map(block_text).collect(),
                 };
+                // "error:text" makes the whole prompt fail with this message.
+                if let Some(text) = actions.iter().find_map(|a| a.strip_prefix("error:")) {
+                    return responder.respond_with_error(Error::new(-32603, text));
+                }
                 // Work in a separate task, so that this agent can still receive messages.
                 connection.spawn(async move {
                     if actions.is_empty() {

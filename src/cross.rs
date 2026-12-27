@@ -11,6 +11,9 @@ use crate::config::Config;
 use crate::race::{Outcome, Racer, Task};
 use crate::workspace::Run;
 
+/// The result if nobody can see that a copied test ran.
+const NOT_CONFIRMED: &str = "pass (not confirmed)";
+
 /// One row of the table: the tests of one agent on the code of one agent.
 struct Row {
     /// The positions of the two agents in the race.
@@ -20,6 +23,8 @@ struct Row {
     title: String,
     /// `None` until it is finished. An error says why the two are not comparable.
     result: Option<Result<Check, String>>,
+    /// The test files that were copied for a mixed row.
+    copied: Vec<String>,
 }
 
 impl Row {
@@ -31,6 +36,13 @@ impl Row {
     fn failure(&self) -> Option<&Check> {
         let check = self.result.as_ref()?.as_ref().ok()?;
         (self.is_mixed() && !check.passed).then_some(check)
+    }
+
+    /// True if a copied test passed, but the output does not show that it ran at all.
+    fn is_not_confirmed(&self) -> bool {
+        let passed = matches!(&self.result, Some(Ok(check)) if check.passed
+            && !self.copied.iter().any(|file| names_file(&check.text, file)));
+        self.is_mixed() && passed
     }
 }
 
@@ -73,6 +85,8 @@ impl<'a> Cross<'a> {
             // The dot is important. The name of an agent has no dot, so this folder is free.
             let folder = format!("cross.{index}");
             let (tests, code) = (outcomes[row.tests], outcomes[row.code]);
+            let files = test_files(tests);
+            row.copied = files.iter().map(|file| (*file).to_string()).collect();
             let base = &self.run.base;
             let task = Task::prepare(
                 self.run,
@@ -84,7 +98,7 @@ impl<'a> Cross<'a> {
             );
             let task = task.and_then(|mut task| {
                 task.name.clone_from(&row.title);
-                task.cross_test(&code.patch, &tests.patch, &test_files(tests))?;
+                task.cross_test(&code.patch, &tests.patch, &files)?;
                 Ok(task)
             });
             match task {
@@ -113,6 +127,7 @@ impl<'a> Cross<'a> {
                     code,
                     title: format!("{} tests on {}", owner.name, other.name),
                     result,
+                    copied: Vec::new(),
                 });
             }
         }
@@ -196,13 +211,17 @@ impl<'a> Cross<'a> {
         let titles = self.rows.iter().map(|row| row.title.len());
         let width = titles.max().unwrap_or(0).max("Cross-tests".len());
         let line = |title: &str, result: &str, last: &str| {
-            format!("{title:<width$}   {result:<14}   {last}\n")
+            format!("{title:<width$}   {result:<20}   {last}\n")
         };
         let mut text = line("Cross-tests", "Result", "First failing test");
         for row in &self.rows {
             text += &match &row.result {
                 None => line(&row.title, "not finished", "-"),
                 Some(Err(reason)) => line(&row.title, "not comparable", reason),
+                _ if row.is_not_confirmed() => {
+                    let reason = "the output does not name a copied test";
+                    line(&row.title, NOT_CONFIRMED, reason)
+                }
                 Some(Ok(check)) if check.passed => line(&row.title, &check.result, "-"),
                 Some(Ok(check)) => {
                     let name = check.first_failure.as_deref();
@@ -228,6 +247,7 @@ impl<'a> Cross<'a> {
     /// The results for the history: A on A, A on B, B on A, B on B.
     pub fn results(&self) -> Vec<String> {
         let word = |row: &Row| match &row.result {
+            _ if row.is_not_confirmed() => NOT_CONFIRMED,
             Some(Ok(check)) if check.passed => "pass",
             Some(Ok(_)) => "fail",
             _ => "not comparable",
@@ -265,6 +285,26 @@ fn is_test_file(path: &str) -> bool {
         || ["_test", "_spec", "Test", "Tests"]
             .iter()
             .any(|end| stem.ends_with(end))
+}
+
+/// True if the output of a check names a test file. Test programs do this in different ways:
+/// the full path, a part of the path, only the name, or a class like "shop.OrderTest".
+fn names_file(output: &str, file: &str) -> bool {
+    let is_end = |long: &str, short: &str| {
+        let before = long.strip_suffix(short);
+        before.is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    let stem = Path::new(file).file_stem().unwrap_or_default();
+    let stem = stem.to_str().unwrap_or_default();
+    // A name like "tests" or "index" can be anything.
+    let is_test_name = is_test_file(stem) && !["test", "tests", "conftest"].contains(&stem);
+    let ends = |c: char| c.is_whitespace() || "\"'`():,;".contains(c);
+    output.split(ends).any(|word| {
+        !word.is_empty()
+            && (is_end(file, word)
+                || is_end(word, file)
+                || (is_test_name && word.split('.').any(|part| part == stem)))
+    })
 }
 
 /// True if a check failed because something has a different name, or does not compile.
@@ -335,6 +375,39 @@ mod tests {
             "spec/openapi.yaml",
         ] {
             assert!(!is_test_file(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn knows_if_the_output_names_a_test_file() {
+        for (output, file) in [
+            (
+                "     Running tests/race.rs (target/debug/race-1f)",
+                "tests/race.rs",
+            ),
+            ("tests/test_a.py::test_one PASSED", "tests/test_a.py"),
+            ("PASS app/[id]/page.test.ts", "web/app/[id]/page.test.ts"),
+            ("✓ /home/me/x/src/a.test.ts (3 tests)", "src/a.test.ts"),
+            (
+                "test_one (tests.test_a.Case.test_one) ... ok",
+                "tests/test_a.py",
+            ),
+            (
+                "Running shop.OrderTest",
+                "src/test/java/shop/OrderTest.java",
+            ),
+        ] {
+            assert!(names_file(output, file), "{output}");
+        }
+        for (output, file) in [
+            ("", "tests/a.rs"),
+            ("ok  \texample.com/orders\t0.01s", "orders_test.go"),
+            ("PASS src/data.test.ts", "src/a.test.ts"),
+            ("PASS other/a.test.ts", "src/a.test.ts"),
+            ("12 tests passed", "shop/tests.py"),
+            ("Running tests/race.rs", "tests/common/mod.rs"),
+        ] {
+            assert!(!names_file(output, file), "{output}");
         }
     }
 

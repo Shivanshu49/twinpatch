@@ -20,6 +20,8 @@ pub struct Check {
     pub result: String,
     /// The last 200 lines of the output.
     pub output: String,
+    /// The end of the output, up to 256 KB.
+    pub text: String,
     /// The first failing test, or else the first line with an error. `None` if nothing was found.
     pub first_failure: Option<String>,
 }
@@ -86,6 +88,7 @@ pub async fn run(
         result,
         output: lines[lines.len().saturating_sub(LINES)..].join("\n"),
         first_failure: if passed { None } else { first_failure(&lines) },
+        text,
     })
 }
 

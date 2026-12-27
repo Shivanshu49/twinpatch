@@ -29,7 +29,7 @@ struct Race {
     /// Only if the user turned on `save_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
-    /// The cross-tests: "pass", "fail" or "not comparable" for A on A, A on B, B on A and B on B.
+    /// The cross-tests: "pass", "pass (not confirmed)", "fail" or "not comparable" for A on A, A on B, B on A and B on B.
     /// A and B are in the same order as in `agents`. Empty if there were no cross-tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cross: Vec<String>,

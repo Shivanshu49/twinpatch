@@ -7,10 +7,9 @@ use std::process::Child;
 
 use common::{Project, Run, assert_clean, finish, is_running, send_signal, wait_until};
 
-/// Runs each script in tests/ and stops at the first one that fails. It writes the name of that
-/// test in the same way as `cargo test`.
-const CHECK: &str =
-    r#"check = 'for t in tests/*.sh; do sh "$t" || { echo "test $t ... FAILED"; exit 1; }; done'"#;
+/// Names and runs each script in tests/ and stops at the first one that fails. It writes the name
+/// of that test in the same way as `cargo test`.
+const CHECK: &str = r#"check = 'for t in tests/*.sh; do echo "run $t"; sh "$t" || { echo "test $t ... FAILED"; exit 1; }; done'"#;
 
 /// `a` and `b` give different text to app.txt. The test of `a` accepts only its own text.
 const A: &[&str] = &[
@@ -120,6 +119,24 @@ fn without_new_tests_nothing_runs() {
 }
 
 #[test]
+fn a_pass_without_a_sign_of_the_copied_test_is_not_confirmed() {
+    // This check never says which tests it runs, so maybe it did not run the copied one.
+    let project = project(A, B, "check = 'echo all good'");
+    let run = project.run(&["race", "go"], "y\nq\n");
+    let reason = pair(
+        "pass (not confirmed)",
+        "the output does not name a copied test",
+    );
+    assert_eq!(row(&run, "a", "b"), reason, "{run:?}");
+    assert_eq!(row(&run, "b", "a"), reason, "{run:?}");
+    // Nothing was copied here.
+    assert_eq!(row(&run, "a", "a"), pair("pass", "-"));
+    let history = history(&project);
+    let cross = r#""cross":["pass","pass (not confirmed)","pass (not confirmed)","pass"]"#;
+    assert!(history.contains(cross), "{history}");
+}
+
+#[test]
 fn code_that_fails_its_own_check_is_not_comparable() {
     let run = race(A, &[B[0], "write:tests/b_test.sh=exit 1\\n"]);
     let reason = pair("not comparable", "b fails its own check");
@@ -185,7 +202,7 @@ fn test_files_that_do_not_fit_are_not_comparable() {
     let project = project(
         &["write:lib/tests/a.sh=true\\n"],
         &["write:lib=code\\n", B[1]],
-        "check = 'test -f app.txt'",
+        "check = 'test -f app.txt && ls tests'",
     );
     let run = project.run(&["race", "go"], "y\nq\n");
     let (result, reason) = row(&run, "a", "b");
@@ -204,7 +221,7 @@ fn copying_never_follows_a_link() {
     // `b` puts links where `a` has a test file and a folder.
     let file = format!("link:tests/x_test.sh={}/file", outside.display());
     let folder = format!("link:more={}", outside.display());
-    let settings = "[race]\nagents = [\"a\", \"b\"]\n[project]\ncheck = 'true'";
+    let settings = "[race]\nagents = [\"a\", \"b\"]\n[project]\ncheck = 'ls tests'";
     let a: &[&str] = &["write:tests/x_test.sh=true\\n"];
     project.write("tests/old_test.sh", "true\n");
     project.settings(&[("a", a), ("b", &[&file])], settings);
@@ -227,7 +244,7 @@ fn copies_a_link_as_a_link() {
     let link = format!("link:tests/x_test.sh={}", target.display());
     let settings = format!(
         "[race]\nagents = [\"a\", \"b\"]\n[project]\n\
-         check = 'readlink tests/x_test.sh >>{}; true'",
+         check = 'readlink tests/x_test.sh >>{}; ls tests'",
         links.display()
     );
     project.write("tests/old_test.sh", "true\n");

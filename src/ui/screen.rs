@@ -612,6 +612,7 @@ mod tests {
                 passed,
                 result: if passed { "pass" } else { "fail (2)" }.into(),
                 output: "2 tests failed".into(),
+                text: String::new(),
                 first_failure: None,
             }),
             time: Duration::from_secs(250),

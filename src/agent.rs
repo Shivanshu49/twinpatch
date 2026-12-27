@@ -131,7 +131,10 @@ pub async fn run(job: Job, events: Events, stop: Stop, report: &mut Report) -> R
     let agent = AcpAgent::new(AcpAgentConfig::new(program).args(arguments));
 
     let (name, limit) = (job.name.clone(), job.limit);
+    // This text says which vendor the agent is from.
+    let vendor = format!("{name} {}", job.command);
     let (for_updates, for_questions) = (events.clone(), events.clone());
+    let for_talk = events.clone();
     let (updates_name, questions_name) = (name.clone(), name.clone());
 
     let read_only = job.read_only;
@@ -191,7 +194,7 @@ pub async fn run(job: Job, events: Events, stop: Stop, report: &mut Report) -> R
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
             // The first of these three to finish wins. The SDK then stops the agent process.
             tokio::select! {
-                result = talk(&connection, &job, &events) => result,
+                result = talk(&connection, &job, &for_talk) => result,
                 () = stopped(stop) => Ok(Err("stopped".into())),
                 () = tokio::time::sleep(limit) => Ok(Err(format!(
                     "not finished after {:.1} minutes, so it was stopped", limit.as_secs_f64() / 60.0
@@ -203,10 +206,47 @@ pub async fn run(job: Job, events: Events, stop: Stop, report: &mut Report) -> R
     if let Ok(mut shared) = shared.lock() {
         *report = std::mem::take(&mut *shared);
     }
+    // Some agents do not send an error. They write a short text and stop normally.
+    if matches!(result, Ok(Ok(())))
+        && report.text.len() < 500
+        && let Some(help) = key_help(&vendor, &report.text)
+    {
+        let _ = events.send((name.clone(), Event::Warning(help))).await;
+    }
     match result {
         Ok(result) => result,
-        Err(error) => Err(explain(&name, &error)),
+        Err(error) => {
+            let message = explain(&name, &error);
+            let help = key_help(&vendor, &message).map(|help| format!("\n{help}"));
+            Err(message + &help.unwrap_or_default())
+        }
     }
+}
+
+/// What the user can do if a message says that an API key is wrong.
+/// twinpatch only names the variable. It never reads it.
+fn key_help(vendor: &str, message: &str) -> Option<String> {
+    let message = message.to_lowercase();
+    let signs = [
+        "invalid api key",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "incorrect api key",
+    ];
+    if !signs.iter().any(|sign| message.contains(sign)) {
+        return None;
+    }
+    let variable = if vendor.contains("claude") {
+        "ANTHROPIC_API_KEY"
+    } else if vendor.contains("codex") {
+        "OPENAI_API_KEY"
+    } else {
+        "the matching variable of this agent, for example ANTHROPIC_API_KEY or OPENAI_API_KEY"
+    };
+    Some(format!(
+        "The agent says that an API key is wrong. Check {variable}. \
+         twinpatch does not read, show or save the key."
+    ))
 }
 
 /// Waits until the user or a signal asks for a stop.
@@ -343,7 +383,7 @@ async fn set_mode(
 fn translate(update: SessionUpdate) -> Option<Event> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
-            ContentBlock::Text(text) => Some(Event::Text(clean(&text.text))),
+            ContentBlock::Text(text) => Some(Event::Text(hide_keys(&clean(&text.text)))),
             _ => None,
         },
         SessionUpdate::ToolCall(call) => Some(Event::Tool(one_line(&call.title))),
@@ -390,7 +430,7 @@ fn permission_answer(
 }
 
 fn explain(name: &str, error: &Error) -> String {
-    let message = clean(&error.to_string());
+    let message = hide_keys(&clean(&error.to_string()));
     if error.code == ErrorCode::AUTH_REQUIRED {
         return format!(
             "{name} is not signed in ({message}). Sign in with the agent's own official command, \
@@ -448,6 +488,28 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
+/// Replaces API keys, because some error messages contain the key. The known keys start with
+/// "sk-" and have a number in them.
+fn hide_keys(text: &str) -> String {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || "-_*.".contains(c);
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("sk-") {
+        let (before, key) = rest.split_at(start);
+        let key = &key[..key.find(|c| !is_part(c)).unwrap_or(key.len())];
+        let is_word_start = !before.ends_with(|c: char| c.is_ascii_alphanumeric());
+        let is_key = key.len() >= 12 && key.contains(|c: char| c.is_ascii_digit() || c == '*');
+        result += before;
+        result += if is_word_start && is_key {
+            "(hidden key)"
+        } else {
+            key
+        };
+        rest = &rest[start + key.len()..];
+    }
+    result + rest
+}
+
 pub fn one_line(text: &str) -> String {
     clean(&text.replace(['\n', '\t'], " "))
 }
@@ -462,6 +524,29 @@ mod tests {
             clean("a\u{1b}[31mb\r\n\tc\u{9b}d\u{202e}e"),
             "a[31mb\n\tcde"
         );
+    }
+
+    #[test]
+    fn hides_keys_and_nothing_else() {
+        for (text, expected) in [
+            ("key sk-ant-api03-Ab_1, sorry", "key (hidden key), sorry"),
+            ("sk-proj-abcd****wxyz", "(hidden key)"),
+            (
+                "a sk-1234567890 b sk-0987654321",
+                "a (hidden key) b (hidden key)",
+            ),
+            (
+                "the task-force-1234567 and sk-learn",
+                "the task-force-1234567 and sk-learn",
+            ),
+            (
+                "use sk-spinner-three-bounce é",
+                "use sk-spinner-three-bounce é",
+            ),
+            ("sk-", "sk-"),
+        ] {
+            assert_eq!(hide_keys(text), expected);
+        }
     }
 
     #[test]

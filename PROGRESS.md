@@ -1,6 +1,6 @@
 # Progress
 
-Branch `build/v0.4`. Everything here was tested only with the fake agent, never with a real one.
+Branch `build/v0.5`. Everything here was tested only with the fake agent, never with a real one.
 
 | Step | Status |
 |---|---|
@@ -11,6 +11,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
 | 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
 | 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
+| v0.5, 1: small fixes | Done with the fake agent |
 
 ## Decisions
 
@@ -92,9 +93,15 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 - **In the terminal screen you can apply a result before the cross-tests end.** This stops them, and they are saved as "not comparable".
 - **No answer to "Did the cross-tests change your choice?" is not a "no".** `stats` counts only clear answers.
 
+### v0.5, 1: small fixes
+
+- **"Invalid API key" gives a warning or an error that names the variable.** Some agents send an error. Others write a short text and stop normally. twinpatch cannot be sure about a text, so there it is only a warning.
+- **twinpatch hides text that looks like a key** (`sk-...` with a number) in answers and errors of agents. If an agent sends a key in two parts, twinpatch does not see it.
+- **A cross-test that passed is "pass (not confirmed)" if the output does not name a copied test file.** The history saves the same words.
+
 ## Open problems
 
-- **A copied test can pass without running,** if your check has a fixed list of test files. twinpatch cannot see that.
+- **A copied test can pass without running,** if your check has a fixed list of test files. twinpatch says "pass (not confirmed)" then. But if the output names the file for another reason, it says "pass".
 
 - **Nobody measured if team mode saves anything.** PLAN.md section 8 says to measure this before you claim it.
 

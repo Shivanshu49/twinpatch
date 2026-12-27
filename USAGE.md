@@ -48,6 +48,8 @@ twinpatch ask claude "What does this project do?"
 
 The agent works in a temporary copy. twinpatch shows its changes, but never applies them.
 
+If an agent says "Invalid API key", check the variable `ANTHROPIC_API_KEY` (Claude) or `OPENAI_API_KEY` (Codex) in your terminal. twinpatch never reads these variables. It hides a key if an agent writes one in its answer or in an error.
+
 ## Run a race (v0.1)
 
 ```bash
@@ -90,6 +92,7 @@ A failure is a question for you, not a verdict. The tests can be wrong or too st
 - "claude tests on codex" means: the full result of codex, with the test files that claude added or changed on top. If both have the same file, the file of claude wins.
 - Cross-tests use no credits, but they can run your setup and check up to two more times. Turn them off with `--no-cross`.
 - "Not comparable" always has a reason. For example, an agent added no test files, or the code already fails its own check.
+- "pass (not confirmed)" means: the check passed, but its output does not name a copied test file. Maybe your check did not run it. For example, `go test ./...` never names its files.
 - "May be a different name, not a different behaviour" is a hint. The output looks like a missing name, a missing import or a compile error. The result is still "fail".
 
 **Limits:**
