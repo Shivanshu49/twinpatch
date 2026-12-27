@@ -18,6 +18,8 @@ Many developers pay for more than one coding agent, such as Claude Code, Codex a
 4. You see both diffs with test result, time and reported cost.
 5. You pick one. twinpatch puts it in your branch, not committed.
 
+**Review mode** lets one agent write and another one review and repair it. You pick the version.
+
 **Team mode** lets a strong model plan a big goal and cheaper agents do the small tasks in parallel.
 
 ## Rules that do not change

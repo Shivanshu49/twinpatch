@@ -15,6 +15,7 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 | v0.5, 2: decision screen | Done with the fake agent |
 | v0.5, 3: fast setup and ports | Done with the fake agent. Copy-on-write tested by hand on Btrfs |
 | v0.5, 4: advice from history | Done with the fake agent |
+| v0.5, 5: review mode | Done with the fake agent. A real review is open |
 
 ## Decisions
 
@@ -127,6 +128,14 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 - **The limit of 10 counts for each agent.** If one of the two agents has fewer than 10 races in this project, the line says "only a hint".
 - **A race in which you kept nothing counts as a race without a winner.** So the wins together can be fewer than the races.
 - **If twinpatch cannot read the history, you see a warning, and the race can still start.**
+
+### v0.5, 5: review mode
+
+- **The first agent in `[race]` writes, the second one reviews.** So there is no new setting. To change it, change the order.
+- **The reviewer edits files in its own worktree,** which starts with the changes of the writer. So its suggestion is a real diff that your check can test, not a patch in a text. It asks for permission like every other agent.
+- **Version 2 has the changes of both agents.** Its time and cost in the table are only for the review, and a line under the table says so.
+- **Review mode has only plain text,** like team mode. The terminal screen shows two agents that work at the same time, and here they work one after the other.
+- **A review is not in the history.** The win rate counts races, and a review has no two competing results.
 
 ## Open problems
 

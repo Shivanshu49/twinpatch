@@ -80,6 +80,7 @@ src/
   cross.rs       runs the tests of each agent on the code of the other one
   copy.rs        checks if a folder with dependencies can be copied into a worktree
   decide.rs      finds what is different between the results, and what could be a risk
+  review.rs      one agent writes, another one reviews (from v0.5)
   team.rs        runs a planner, workers and a reviewer (from v0.4)
   store.rs       saves history
   process.rs     starts programs so that none stays open after a crash
@@ -91,6 +92,7 @@ tests/
   cross.rs       full test of the cross-tests with fake agents
   setup.rs       test of the fast setup and the ports
   decision.rs    test of the decision screen in plain text
+  review.rs      full test of review mode with fake agents
   team.rs        full test of team mode with fake agents
 ```
 

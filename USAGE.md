@@ -160,6 +160,21 @@ If a cross-test failed and you apply a result, twinpatch asks if the cross-tests
 | `x` | Stop this agent |
 | `q` | Quit and clean up. Press it twice, because it deletes the results |
 
+## Review mode (v0.5)
+
+```bash
+twinpatch review "Add pagination to GET /orders"
+```
+
+1. The first agent in `agents` of `[race]` does the task. The second one reviews it.
+2. The reviewer gets the task, the changes and the result of your check. It writes what it found. It can also repair problems directly, in its own worktree.
+3. You see two versions with their test results. Version 1 is the work of the writer. Version 2, for example `claude+codex`, also has the changes of the reviewer.
+4. `1` and `2` show the full diff of a version. `s` shows only what the reviewer changed. `a` applies one version, not committed. `q` keeps none.
+
+If the reviewer changes nothing or fails, you can still apply version 1. To change who writes, change the order of `agents`.
+
+Review mode uses credits of both agents, one after the other. It always uses plain text, and `twinpatch stats` does not count it.
+
 ## See which agent wins (v0.3)
 
 ```bash
@@ -218,6 +233,7 @@ twinpatch clean     # removes old worktrees and stops lost processes
 |---|---|
 | Small fix | One agent, without twinpatch |
 | Important or unclear task | `race` |
+| One agent writes, and you want a second opinion | `review` |
 | Large goal with separate parts | `team` |
 
 A race uses about double the credits, because two agents do the same work.

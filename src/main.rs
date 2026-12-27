@@ -8,6 +8,7 @@ mod cross;
 mod decide;
 mod process;
 mod race;
+mod review;
 mod store;
 mod team;
 mod ui;
@@ -53,6 +54,8 @@ enum Command {
         #[arg(long)]
         no_cross: bool,
     },
+    /// Let one agent do a task and another one review it. You pick the version
+    Review { task: String },
     /// Let a planner split a big goal into tasks, and let other agents do them
     Team { goal: String },
     /// Show how often each agent won
@@ -99,6 +102,7 @@ async fn main() -> ExitCode {
             plain,
             no_cross,
         } => race(&task, plain, !no_cross).await,
+        Command::Review { task } => review(&task).await,
         Command::Team { goal } => team(&goal).await,
         Command::Stats { project } => stats(project),
         Command::Clean => clean().await,
@@ -349,9 +353,30 @@ async fn compare(
     let summary = decide::summary(cross.run, &results, Some(cross));
     screen.line(&format!("\n{}\n{}", decide::TITLE, summary.trim_end()));
     tokio::select! {
-        result = screen.choose(project, cross.run, outcomes) => result,
+        result = screen.choose(project, cross.run, outcomes, None) => result,
         () = agent::stopped(stop) => Err("stopped".into()),
     }
+}
+
+async fn review(prompt: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    let names @ [writer, reviewer] = config.racers()?;
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen.line(&format!(
+        "Review mode uses credits of both agents, one after the other: \
+         {writer} writes, {reviewer} reviews."
+    ));
+    screen.commands(&config, &names)?;
+    let stop = stop_on_signal()?;
+    if !confirm_start(&mut screen, "Start the writer?", &stop).await? {
+        return Ok(());
+    }
+    let mut run = Run::create(&project)?;
+    let result = review::run(&project, &run, &config, prompt, &mut screen, stop).await;
+    run.remove()?;
+    result
 }
 
 async fn team(goal: &str) -> Result<(), String> {

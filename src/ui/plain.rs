@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{Event, clean};
 use crate::config::Config;
 use crate::race::Outcome;
-use crate::workspace::{Project, Run};
+use crate::workspace::{Patch, Project, Run};
 
 #[derive(Default)]
 pub struct Plain {
@@ -96,18 +96,22 @@ impl Plain {
         Ok(())
     }
 
-    /// Lets the user pick one result.
+    /// Lets the user pick one result. `suggestion` is a reviewer and only its own changes.
     /// Returns the name of the agent whose result was applied.
     pub async fn choose(
         &mut self,
         project: &Project,
         run: &Run,
         outcomes: &[Outcome],
+        suggestion: Option<(&str, &Patch)>,
     ) -> Result<Option<String>, String> {
         let numbers = || outcomes.iter().enumerate().map(|(i, o)| (i + 1, &o.name));
-        let show: String = numbers()
+        let mut show: String = numbers()
             .map(|(number, name)| format!("[{number}] show {name} diff   "))
             .collect();
+        if let Some((name, _)) = suggestion {
+            show += &format!("[s] show only the changes of {name}   ");
+        }
         let pick: String = numbers()
             .map(|(number, name)| format!("[{number}] {name}   "))
             .collect();
@@ -140,6 +144,9 @@ impl Plain {
                         }
                         Err(error) => self.line(&format!("Not applied: {error}")),
                     }
+                }
+                Some("s") if let Some((_, patch)) = suggestion => {
+                    self.line(&format!("\n{}", patch.text));
                 }
                 Some(typed) => match find(typed) {
                     Some(outcome) => self.details(outcome),

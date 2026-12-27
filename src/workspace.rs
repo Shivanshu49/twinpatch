@@ -210,11 +210,15 @@ impl Run {
 
     /// Everything that changed between the start of the run and `commit`.
     pub fn difference(&self, commit: &str) -> Result<Patch, String> {
-        Patch::read(|arguments| {
+        let patch = Patch::read(|arguments| {
             git(
                 &self.project,
                 &[arguments, &[self.base.as_str(), commit]].concat(),
             )
+        })?;
+        Ok(Patch {
+            tree: commit.into(),
+            ..patch
         })
     }
 
@@ -378,13 +382,23 @@ pub struct Patch {
     pub files: Vec<String>,
     /// The files that are new or changed. Deleted files are only in `files`.
     pub kept: Vec<String>,
-    /// The ID of the git "tree" with all files after the work. Empty for a combined patch.
+    /// The ID of the git "tree" or commit with all files after the work.
     pub tree: String,
     pub added: u64,
     pub removed: u64,
 }
 
 impl Patch {
+    /// The diff for the prompt of a reviewer. A very long diff is cut.
+    pub fn for_prompt(&self) -> String {
+        const LIMIT: usize = 100_000;
+        let mut diff: String = self.text.chars().take(LIMIT).collect();
+        if diff.len() < self.text.len() {
+            diff += "\n(The diff is longer. Read the rest in the files.)";
+        }
+        diff
+    }
+
     /// Runs `git diff` in different forms. `git` adds what to compare and runs the command.
     fn read(git: impl Fn(&[&str]) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         // The settings of the user can change the form of a diff. These options prevent that.
