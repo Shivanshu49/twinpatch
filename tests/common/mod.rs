@@ -106,6 +106,9 @@ impl Project {
             .env_remove("VISUAL")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            // For the demo: its folder is here, and its agents do not wait.
+            .env("TMPDIR", &self.base)
+            .env("TWINPATCH_DEMO_FAST", "1")
     }
 
     /// Makes a small program that twinpatch starts as the text editor.

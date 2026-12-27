@@ -1,6 +1,6 @@
 //! The terminal screen for a race: two agents side by side.
 //!
-//! `App` has the state. It changes with events (`event`) and keys (`key`), and `draw` shows it.
+//! `Window` is the real terminal. `App` has the state of the race. It changes with events (`event`) and keys (`key`), and `draw` shows it.
 //! `App` never touches the real terminal, so the tests can use it without one.
 
 use std::time::{Duration, Instant};
@@ -17,11 +17,28 @@ use super::duration;
 use crate::agent::{Event, Stop, stopped};
 use crate::cross::Cross;
 use crate::decide::{self, TITLE as DECISION};
+use crate::demo;
 use crate::race::{Outcome, Racer};
 use crate::workspace::Project;
 
-const HELP: &str =
-    "Tab other  y/n answer  c compare  d diff  t cross-tests  a apply  x stop  q quit";
+/// The page behind "?". The last line of the screen has only the keys that are useful now.
+const KEYS: &str = "
+  Tab            go to the other agent
+  y / n          answer a question: allow one time, or reject
+  arrows         scroll, also PageUp and PageDown
+  x              stop this agent
+
+  After both agents are finished:
+  c              compare: what is different
+  d              diff: the changed lines of this agent
+  t              cross-tests: the tests of each agent on the other code
+  a              apply the result of this agent, without a commit
+
+  Esc            close a page
+  q, then q      quit. Results that you did not apply are deleted
+";
+const KEYS_TITLE: &str = "All keys";
+const KEYS_FOOTER: &str = "Esc close   q quit";
 
 /// The title of the page with the cross-tests.
 const CROSS: &str = "Cross-tests";
@@ -29,11 +46,15 @@ const CROSS: &str = "Cross-tests";
 /// The part of the text of an agent that is kept for the screen.
 const LOG_SIZE: usize = 20_000;
 
-/// How the user left the screen.
-pub enum End {
-    Applied(String),
-    /// Nothing was applied. If there was an error before, it is here.
-    Quit(Option<String>),
+/// How the user left the race.
+#[derive(Default)]
+pub struct End {
+    /// The agent whose result was applied.
+    pub applied: Option<String>,
+    /// Why the last try to apply a result failed.
+    pub error: Option<String>,
+    /// True after Ctrl+C or a signal. Then twinpatch shows nothing more.
+    pub at_once: bool,
 }
 
 /// What the program must do after a key.
@@ -81,36 +102,160 @@ struct App {
     /// The text of the decision screen. Empty until both agents are finished.
     decision: String,
     message: String,
+    /// True while the page with all keys is open. It covers everything else.
+    help: bool,
     /// True after the first "q".
     quitting: bool,
+    /// True after Ctrl+C.
+    at_once: bool,
 }
 
-/// Shows the race until the user applies a result or quits.
-/// Results that are finished move into `outcomes`. Agents that still work stay in `racers`.
-pub async fn race(
-    project: &Project,
-    cross: &mut Cross<'_>,
-    task: &str,
-    racers: &mut Vec<Racer>,
-    events: mpsc::Receiver<(String, Event)>,
-    stop: Stop,
-    outcomes: &mut Vec<Outcome>,
-) -> Result<End, String> {
-    let names: Vec<&str> = racers.iter().map(|racer| racer.name.as_str()).collect();
-    let mut app = App::new(task, &names);
-    let failed = |error: std::io::Error| format!("the terminal screen failed: {error}");
-    // This also makes sure that a crash ("panic") gives the terminal back first.
-    let mut terminal = ratatui::try_init().map_err(failed)?;
-    let end = app
-        .run(&mut terminal, project, cross, racers, events, stop)
-        .await;
-    ratatui::restore();
-    outcomes.extend(app.panels.into_iter().filter_map(|panel| panel.outcome));
-    end.map_err(failed)
+type Keys = mpsc::Receiver<std::io::Result<event::Event>>;
+
+/// The real terminal, from the first page to the last one. The end of a `Window` always gives the
+/// terminal back.
+pub struct Window {
+    terminal: ratatui::DefaultTerminal,
+    keys: Keys,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+impl Window {
+    pub fn open() -> Result<Self, String> {
+        // This also makes sure that a crash ("panic") gives the terminal back first.
+        let terminal = ratatui::try_init().map_err(failed)?;
+        let keys = read_keys();
+        Ok(Self { terminal, keys })
+    }
+
+    /// The first page of the demo. It returns false if the user does not want to start.
+    pub async fn start_demo(&mut self, stop: &Stop) -> Result<bool, String> {
+        let [enter, esc, help, quit] = [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('?'),
+            KeyCode::Char('q'),
+        ];
+        let footer = "Enter start the demo   ? all keys   q quit";
+        loop {
+            let intro = Page::new("Demo: two fake agents, no credits", demo::INTRO);
+            let wanted = [enter, help, quit];
+            let key = self.page("DEMO", intro, footer, &wanted, stop).await?;
+            if key != Some(help) {
+                return Ok(key == Some(enter));
+            }
+            let keys = Page::new(KEYS_TITLE, KEYS);
+            let wanted = [esc, help, quit];
+            let key = self.page("DEMO", keys, KEYS_FOOTER, &wanted, stop).await?;
+            if key.is_none_or(|key| key == quit) {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// The last page: what changed, and what to do next.
+    pub async fn end(&mut self, title: &str, text: &str, stop: &Stop) -> Result<(), String> {
+        let page = Page::new("The end", text);
+        let wanted = [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('q')];
+        let key = self.page(title, page, "Enter close", &wanted, stop);
+        key.await.map(drop)
+    }
+
+    /// Shows a page until the user presses one of the keys in `wanted`.
+    /// `None` means that twinpatch must stop, because of Ctrl+C or a signal.
+    async fn page(
+        &mut self,
+        title: &str,
+        mut page: Page,
+        footer: &str,
+        wanted: &[KeyCode],
+        stop: &Stop,
+    ) -> Result<Option<KeyCode>, String> {
+        loop {
+            let draw = |frame: &mut Frame| draw_page(frame, title, &page, footer);
+            self.terminal.draw(draw).map_err(failed)?;
+            tokio::select! {
+                Some(input) = self.keys.recv() => match input.map_err(failed)? {
+                    event::Event::Key(key) if key.kind != KeyEventKind::Press => {}
+                    event::Event::Key(key) if is_ctrl_c(key) => return Ok(None),
+                    event::Event::Key(key) if wanted.contains(&key.code) => {
+                        return Ok(Some(key.code));
+                    }
+                    event::Event::Key(key) => page.scroll(scroll_lines(key.code)),
+                    // For example a new size of the terminal.
+                    _ => {}
+                },
+                () = stopped(stop.clone()) => return Ok(None),
+            }
+        }
+    }
+
+    /// Shows the race until the user applies a result or quits.
+    /// Results that are finished move into `outcomes`. Agents that still work stay in `racers`.
+    #[allow(clippy::too_many_arguments)] // Each one is a different part of the race.
+    pub async fn race(
+        &mut self,
+        project: &Project,
+        cross: &mut Cross<'_>,
+        title: &str,
+        racers: &mut Vec<Racer>,
+        events: mpsc::Receiver<(String, Event)>,
+        stop: Stop,
+        outcomes: &mut Vec<Outcome>,
+    ) -> Result<End, String> {
+        let names: Vec<&str> = racers.iter().map(|racer| racer.name.as_str()).collect();
+        let mut app = App::new(title, &names);
+        let end = app.run(self, project, cross, racers, events, stop).await;
+        outcomes.extend(app.panels.into_iter().filter_map(|panel| panel.outcome));
+        end.map_err(failed)
+    }
+}
+
+fn failed(error: std::io::Error) -> String {
+    format!("the terminal screen failed: {error}")
+}
+
+/// In the full screen, the terminal sends Ctrl+C as a key, not as a signal.
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// How many lines a key moves the text. Most keys do not move it.
+fn scroll_lines(key: KeyCode) -> isize {
+    match key {
+        KeyCode::Up => -1,
+        KeyCode::Down => 1,
+        KeyCode::PageUp => -10,
+        KeyCode::PageDown => 10,
+        _ => 0,
+    }
+}
+
+/// The first line of every screen.
+fn title_line(title: &str) -> Line<'_> {
+    Line::from(vec![Span::from("twinpatch  ").bold(), Span::from(title)])
+}
+
+/// A screen with one page and nothing else.
+fn draw_page(frame: &mut Frame, title: &str, page: &Page, footer: &str) {
+    let [top, main, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    frame.render_widget(title_line(title), top);
+    page.draw(frame, main, String::new());
+    frame.render_widget(Line::from(footer).dim(), bottom);
 }
 
 /// Reads keys in its own thread, because reading blocks. The thread ends with the receiver.
-fn read_keys() -> mpsc::Receiver<std::io::Result<event::Event>> {
+fn read_keys() -> Keys {
     let (sender, keys) = mpsc::channel(20);
     std::thread::spawn(move || {
         while !sender.is_closed() {
@@ -129,7 +274,7 @@ fn read_keys() -> mpsc::Receiver<std::io::Result<event::Event>> {
 }
 
 impl App {
-    fn new(task: &str, names: &[&str]) -> Self {
+    fn new(title: &str, names: &[&str]) -> Self {
         let panel = |name: &&str| Panel {
             name: (*name).to_string(),
             stage: "starting".into(),
@@ -140,30 +285,31 @@ impl App {
             started: Instant::now(),
         };
         Self {
-            title: crate::agent::clean(&task.replace(['\n', '\t'], " ")),
+            title: title.into(),
             panels: names.iter().map(panel).collect(),
             focus: 0,
             page: None,
             cross: String::new(),
             decision: String::new(),
             message: String::new(),
+            help: false,
             quitting: false,
+            at_once: false,
         }
     }
 
     async fn run(
         &mut self,
-        terminal: &mut ratatui::DefaultTerminal,
+        window: &mut Window,
         project: &Project,
         cross: &mut Cross<'_>,
         racers: &mut Vec<Racer>,
         mut events: mpsc::Receiver<(String, Event)>,
         stop: Stop,
     ) -> std::io::Result<End> {
-        let mut keys = read_keys();
         let mut last_error = None;
         loop {
-            terminal.draw(|frame| self.draw(frame))?;
+            window.terminal.draw(|frame| self.draw(frame))?;
             let mut action = Action::Nothing;
             tokio::select! {
                 Some((name, event)) = events.recv() => {
@@ -174,12 +320,15 @@ impl App {
                         self.event(&name, event);
                     }
                 }
-                Some(input) = keys.recv() => {
+                Some(input) = window.keys.recv() => {
                     if let event::Event::Key(key) = input? && key.kind == KeyEventKind::Press {
                         action = self.key(key);
                     }
                 }
-                () = stopped(stop.clone()) => action = Action::Quit,
+                () = stopped(stop.clone()) => {
+                    self.at_once = true;
+                    action = Action::Quit;
+                }
                 // Draw again now and then, for the clock.
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
@@ -202,7 +351,13 @@ impl App {
             }
             match action {
                 Action::Nothing => {}
-                Action::Quit => return Ok(End::Quit(last_error)),
+                Action::Quit => {
+                    return Ok(End {
+                        applied: None,
+                        error: last_error,
+                        at_once: self.at_once,
+                    });
+                }
                 Action::Stop(index) => {
                     let name = &self.panels[index].name;
                     for racer in racers.iter().filter(|racer| racer.name == *name) {
@@ -213,7 +368,12 @@ impl App {
                     let panel = &self.panels[index];
                     if let Some(outcome) = &panel.outcome {
                         match project.apply(cross.run, &panel.name, &outcome.patch) {
-                            Ok(()) => return Ok(End::Applied(panel.name.clone())),
+                            Ok(()) => {
+                                return Ok(End {
+                                    applied: Some(panel.name.clone()),
+                                    ..End::default()
+                                });
+                            }
                             Err(error) => {
                                 self.page = Some(Page::new("Not applied", &error));
                                 last_error = Some(error);
@@ -297,12 +457,17 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
-        // In this screen the terminal sends Ctrl+C as a key, not as a signal.
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if is_ctrl_c(key) {
+            self.at_once = true;
             return Action::Quit;
         }
         let second_q = std::mem::take(&mut self.quitting);
         self.message.clear();
+        // This page covers a question or a result. So no other key may answer or apply it.
+        if self.help && key.code != KeyCode::Char('q') {
+            self.help = !matches!(key.code, KeyCode::Esc | KeyCode::Char('?'));
+            return Action::Nothing;
+        }
         let focus = self.focus;
         let everyone_finished = self.panels.iter().all(|panel| panel.outcome.is_some());
         let (decision_open, cross_open) = (self.shows(DECISION), self.shows(CROSS));
@@ -339,6 +504,7 @@ impl App {
             }
             KeyCode::Char('t') if cross_open => self.page = None,
             KeyCode::Char('t') => self.page = Some(Page::new(CROSS, &self.cross)),
+            KeyCode::Char('?') => self.help = true,
             KeyCode::Esc => self.page = None,
             KeyCode::Char('x') if panel.outcome.is_none() => {
                 panel.stage = "stopping".into();
@@ -357,11 +523,7 @@ impl App {
                 self.message =
                     "Press q again to quit. Results that are not applied are deleted.".into();
             }
-            KeyCode::Up => self.scroll(-1),
-            KeyCode::Down => self.scroll(1),
-            KeyCode::PageUp => self.scroll(-10),
-            KeyCode::PageDown => self.scroll(10),
-            _ => {}
+            other => self.scroll(scroll_lines(other)),
         }
         Action::Nothing
     }
@@ -370,8 +532,7 @@ impl App {
     fn scroll(&mut self, lines: isize) {
         let panel = &mut self.panels[self.focus];
         if let Some(page) = &mut self.page {
-            let last = page.lines.len().saturating_sub(1);
-            page.scroll = page.scroll.saturating_add_signed(lines).min(last);
+            page.scroll(lines);
         } else if let Some(question) = &mut panel.question {
             question.scroll = question.scroll.saturating_add_signed(lines);
         } else {
@@ -402,20 +563,25 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        if self.help {
+            let keys = Page::new(KEYS_TITLE, KEYS);
+            let footer = match self.message.as_str() {
+                "" => KEYS_FOOTER,
+                message => message,
+            };
+            return draw_page(frame, &self.title, &keys, footer);
+        }
         let question = self.panels[self.focus].question.is_some() && self.page.is_none();
-        let [title, main, question_area, bottom] = Layout::vertical([
+        let [title, main, question_area, message, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(if question { 9 } else { 0 }),
+            Constraint::Length(u16::from(!self.message.is_empty())),
             Constraint::Length(1),
         ])
         .areas(frame.area());
 
-        let name = Span::from("twinpatch  ").bold();
-        frame.render_widget(
-            Line::from(vec![name, Span::from(self.title.as_str())]),
-            title,
-        );
+        frame.render_widget(title_line(&self.title), title);
         match &self.page {
             Some(page) => {
                 // Such a page covers both agents, so it must say which one "a" applies.
@@ -439,12 +605,29 @@ impl App {
         if let (true, Some(open)) = (question, &mut panel.question) {
             open.draw(frame, question_area, &panel.name);
         }
-        let line = if self.message.is_empty() {
-            Line::from(HELP).dim()
-        } else {
-            Line::from(self.message.as_str()).yellow()
-        };
-        frame.render_widget(line, bottom);
+        frame.render_widget(Line::from(self.message.as_str()).yellow(), message);
+        frame.render_widget(Line::from(self.footer()).dim(), bottom);
+    }
+
+    /// The keys that are useful now, at most five.
+    fn footer(&self) -> String {
+        let panel = &self.panels[self.focus];
+        let mut keys = Vec::new();
+        if panel.question.is_some() && self.page.is_none() {
+            keys.extend(["y allow".to_string(), "n reject".into()]);
+        }
+        keys.push("Tab other agent".into());
+        if panel.outcome.is_some() {
+            keys.push("d diff".into());
+        } else if panel.question.is_none() {
+            keys.push("x stop this agent".into());
+        }
+        let everyone_finished = self.panels.iter().all(|panel| panel.outcome.is_some());
+        if everyone_finished && panel.has_changes() {
+            keys.push(format!("a apply {}", panel.name));
+        }
+        keys.extend(["? all keys".into(), "q quit".into()]);
+        keys.join("   ")
     }
 }
 
@@ -495,7 +678,9 @@ impl Panel {
             (None, Some(_)) => "ASKS YOU".into(),
             (None, None) => format!("{} {}", self.stage, duration(self.started.elapsed())),
         };
-        let mut block = Block::bordered().title(format!(" {}: {state} ", self.name));
+        // The active agent also has a sign, because not everybody sees the color.
+        let sign = if focused { '>' } else { ' ' };
+        let mut block = Block::bordered().title(format!(" {sign} {}: {state} ", self.name));
         if focused {
             block = block.border_style(Style::new().fg(Color::Yellow).bold());
         }
@@ -508,14 +693,14 @@ impl Panel {
                 lines.push(Line::from(format!("{title:<7}{value}")).bold());
             }
             if let Some(error) = &outcome.error {
-                let error = wrap(error, inside.width).into_iter().take(6);
+                let error = wrap(error, inside.width.into()).into_iter().take(6);
                 lines.extend(error.map(|line| Line::from(line).red()));
             }
             lines.push(Line::from("─".repeat(inside.width.into())).dim());
         }
         // The end of the log is the newest part, so show that.
         let height = usize::from(inside.height).saturating_sub(lines.len());
-        let log = wrap(self.log.trim_end(), inside.width);
+        let log = wrap(self.log.trim_end(), inside.width.into());
         let hidden = log.len().saturating_sub(height);
         self.scroll = self.scroll.min(hidden);
         let start = hidden - self.scroll;
@@ -530,7 +715,7 @@ impl Question {
             .title(format!(" {name} asks for permission "))
             .border_style(Style::new().fg(Color::Red).bold());
         let inside = block.inner(area);
-        let lines = wrap(&self.text, inside.width);
+        let lines = wrap(&self.text, inside.width.into());
         let height = usize::from(inside.height);
         let hidden = lines.len().saturating_sub(height);
         self.scroll = self.scroll.min(hidden);
@@ -559,13 +744,20 @@ impl Page {
         }
     }
 
+    fn scroll(&mut self, lines: isize) {
+        let last = self.lines.len().saturating_sub(1);
+        self.scroll = self.scroll.saturating_add_signed(lines).min(last);
+    }
+
     fn draw(&self, frame: &mut Frame, area: Rect, hint: String) {
-        let position = format!(" line {} of {} ", self.scroll + 1, self.lines.len());
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .title(format!(" {} ", self.title))
-            .title_bottom(position)
             .title_bottom(Line::from(hint).right_aligned());
         let inside = block.inner(area);
+        if self.scroll > 0 || self.lines.len() > inside.height.into() {
+            let position = format!(" line {} of {} ", self.scroll + 1, self.lines.len());
+            block = block.title_bottom(position);
+        }
         frame.render_widget(block, area);
         // Only the visible lines are prepared, because a diff can be very long.
         let mut lines = Vec::new();
@@ -580,7 +772,7 @@ impl Page {
                 _ => Color::Reset,
             };
             lines.extend(
-                wrap(line, inside.width)
+                wrap(line, inside.width.into())
                     .into_iter()
                     .map(|part| Line::from(part).fg(color)),
             );
@@ -590,8 +782,8 @@ impl Page {
 }
 
 /// Breaks text into lines that fit. Nothing is cut off, so the user can see everything.
-fn wrap(text: &str, width: u16) -> Vec<String> {
-    let width = usize::from(width.max(1));
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
     let mut lines = Vec::new();
     for line in text.replace('\t', "    ").lines() {
         let (mut part, mut used) = (String::new(), 0);
@@ -602,14 +794,21 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
             } else {
                 Span::from(character.to_string()).width()
             };
-            if used + size > width {
-                lines.push(std::mem::take(&mut part));
-                used = 0;
+            // A space can stay over the end, because nobody sees it there.
+            if used + size > width && character != ' ' {
+                // Break between two words. If the last space is far away, break in the word.
+                let space = part.rfind(' ').filter(|space| space * 2 >= width);
+                let rest = space.map(|space| part.split_off(space + 1));
+                lines.push(std::mem::replace(&mut part, rest.unwrap_or_default()));
+                used = Span::from(part.as_str()).width();
             }
             part.push(character);
             used += size;
         }
         lines.push(part);
+    }
+    if lines.is_empty() {
+        lines.push(String::new()); // An empty line stays an empty line.
     }
     lines
 }
@@ -747,8 +946,6 @@ mod tests {
         assert!(screen(&mut app, 80, 24).contains("Tests   newer"));
         press(&mut app, KeyCode::Char('c'));
         assert!(!screen(&mut app, 80, 24).contains("Tests   newer"));
-        app.message.clear();
-        assert!(screen(&mut app, 80, 24).contains("c compare"));
     }
 
     #[test]
@@ -788,8 +985,7 @@ mod tests {
         press(&mut app, KeyCode::Char('t'));
         assert!(screen(&mut app, 80, 24).contains("claude tests on codex   pass"));
         press(&mut app, KeyCode::Esc);
-        app.message.clear();
-        assert!(screen(&mut app, 80, 24).contains("t cross-tests"));
+        assert!(!screen(&mut app, 80, 24).contains("tests on"));
     }
 
     #[test]
@@ -881,6 +1077,110 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_has_only_the_useful_keys() {
+        let mut app = app();
+        let last_line = |app: &mut App| {
+            let text = screen(app, 80, 24);
+            let line = text.lines().last().unwrap().trim_matches('"').trim_end();
+            assert!(line.split("   ").count() <= 5, "{line}");
+            line.to_string()
+        };
+        let working = "Tab other agent   x stop this agent   ? all keys   q quit";
+        assert_eq!(last_line(&mut app), working);
+        let _reply = ask(&mut app, "claude", "Run it");
+        let question = "y allow   n reject   Tab other agent   ? all keys   q quit";
+        assert_eq!(last_line(&mut app), question);
+        app.finished(outcome("claude", true));
+        app.finished(Outcome::new("codex".into()));
+        // The message has its own line, so the keys are always visible.
+        let finished = "Tab other agent   d diff   a apply claude   ? all keys   q quit";
+        assert_eq!(last_line(&mut app), finished);
+        assert!(screen(&mut app, 80, 24).contains("Both agents are finished"));
+        press(&mut app, KeyCode::Tab);
+        let no_changes = "Tab other agent   d diff   ? all keys   q quit";
+        assert_eq!(last_line(&mut app), no_changes);
+    }
+
+    #[test]
+    fn the_help_page_covers_everything_and_blocks_other_keys() {
+        let mut app = app();
+        let mut reply = ask(&mut app, "claude", "Run npm install");
+        screen(&mut app, 80, 24);
+        press(&mut app, KeyCode::Char('?'));
+        let text = screen(&mut app, 80, 24);
+        for part in ["All keys", "cross-tests", "q, then q", "Esc close"] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        // The user does not see the question now, so "y" must not answer it.
+        assert!(!text.contains("Run npm install"));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(reply.try_recv().is_err());
+        press(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app, 80, 24).contains("Run npm install"));
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(reply.try_recv(), Ok(true));
+
+        // The page that was open before is still there. Nothing is applied from behind the help.
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", true));
+        app.decided("Tests   pass");
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Nothing);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(screen(&mut app, 80, 24).contains("What is different"));
+
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(screen(&mut app, 80, 24).contains("Press q again to quit"));
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn a_sign_shows_the_active_agent() {
+        let mut app = app();
+        assert!(screen(&mut app, 80, 24).contains("> claude: starting"));
+        press(&mut app, KeyCode::Tab);
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("> codex: starting") && !text.contains("> claude"));
+    }
+
+    #[test]
+    fn the_first_and_the_last_page_fit_into_80x24() {
+        let patch = |files: u32| Patch {
+            files: (1..=files).map(|n| format!("src/file{n}.rs")).collect(),
+            ..Patch::default()
+        };
+        // A result of the demo has at most three files.
+        let (many, three) = (patch(20), patch(3));
+        let (many, three) = (Some(("claude", &many)), Some(("fake-a", &three)));
+        for (text, last) in [
+            (demo::INTRO.to_string(), "your statistics do not change"),
+            (KEYS.into(), "q, then q"),
+            (crate::ui::the_end(many, false), "git commit -a"),
+            (
+                crate::ui::the_end(three, true),
+                "uses credits of both agents",
+            ),
+            (
+                crate::ui::the_end(None, true),
+                "uses credits of both agents",
+            ),
+        ] {
+            let page = Page::new("page", &text);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let draw = |frame: &mut Frame| draw_page(frame, "DEMO", &page, "Enter close");
+            terminal.draw(draw).unwrap();
+            let shown = terminal.backend().to_string();
+            // "line 1 of 30" is only there if the text does not fit.
+            assert!(
+                shown.contains(last) && !shown.contains("line 1 of"),
+                "{shown}"
+            );
+            assert!(page.lines.iter().all(|line| line.len() <= 78), "{shown}");
+        }
+    }
+
+    #[test]
     fn stop_and_quit() {
         let mut app = app();
         press(&mut app, KeyCode::Tab);
@@ -927,5 +1227,9 @@ mod tests {
     fn wrap_keeps_everything() {
         assert_eq!(wrap("abcdef\n\ngh", 4), ["abcd", "ef", "", "gh"]);
         assert_eq!(wrap("漢字漢", 4), ["漢字", "漢"]);
+        assert_eq!(wrap("", 4), [""]);
+        // It breaks between two words, but not far away from the end of the line.
+        assert_eq!(wrap("one two three", 8), ["one two ", "three"]);
+        assert_eq!(wrap("a bcdefghijk", 8), ["a bcdefg", "hijk"]);
     }
 }

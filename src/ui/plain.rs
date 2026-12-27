@@ -17,6 +17,8 @@ pub struct Plain {
     reader: Option<oneshot::Receiver<Option<String>>>,
     /// The agent that wrote the last text, if its line is not finished yet.
     open_line: Option<String>,
+    /// True in the demo. Then the end has a different text.
+    pub demo: bool,
 }
 
 impl Plain {
@@ -131,7 +133,7 @@ impl Plain {
             match self.ask(&question).await.as_deref() {
                 // No input is possible any more, so nothing is applied.
                 None | Some("q") => {
-                    self.line("Nothing was applied.");
+                    self.the_end(None);
                     return Ok(None);
                 }
                 Some("a") => {
@@ -147,7 +149,7 @@ impl Plain {
                     }
                     match project.apply(run, name, &outcome.patch) {
                         Ok(()) => {
-                            self.applied(name);
+                            self.the_end(Some((name, &outcome.patch)));
                             return Ok(Some(name.clone()));
                         }
                         Err(error) => self.line(&format!("Not applied: {error}")),
@@ -174,9 +176,10 @@ impl Plain {
         }
     }
 
-    pub fn applied(&mut self, name: &str) {
+    pub fn the_end(&mut self, applied: Option<(&str, &Patch)>) {
         self.line(&format!(
-            "The changes of {name} are in your project, not committed. Read them with `git diff`."
+            "\n{}",
+            super::the_end(applied, self.demo).trim_end()
         ));
     }
 

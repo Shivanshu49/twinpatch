@@ -27,8 +27,7 @@ pub fn guarded(
     port: u16,
     command: &[String],
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let program = std::env::current_exe()
-        .map_err(|error| format!("cannot find the twinpatch program: {error}"))?;
+    let program = this_program()?;
     let folder = folder
         .to_str()
         .ok_or("the folder name is not valid text (UTF-8)")?;
@@ -40,6 +39,11 @@ pub fn guarded(
     .to_vec();
     arguments.extend_from_slice(command);
     Ok((program, arguments))
+}
+
+/// The path of the running twinpatch, to start it a second time.
+pub fn this_program() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|error| format!("cannot find the twinpatch program: {error}"))
 }
 
 /// Finds a free port for the variable PORT. It never gives the same port two times.
@@ -139,11 +143,11 @@ async fn stop_others() {
 /// Sends a signal to a process group: "TERM" asks it to stop, "KILL" stops it at once.
 /// If the group is already gone, nothing happens.
 pub async fn signal_group(signal: &str, group: u32) {
-    // The "-" before the number means "the whole group".
     kill(signal, &[format!("-{group}")]).await;
 }
 
-async fn kill(signal: &str, targets: &[String]) {
+/// Sends a signal to processes. A number with a "-" before it means a whole group.
+pub async fn kill(signal: &str, targets: &[String]) {
     let _ = Command::new("kill")
         .args(["-s", signal, "--"])
         .args(targets)

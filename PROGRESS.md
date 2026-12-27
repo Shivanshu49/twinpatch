@@ -26,6 +26,7 @@ State on 27 December 2026:
 | 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
 | 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
 | 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
+| 7c. Guided mode | Part 1, `twinpatch demo`, is done. The home menu and the guided race are open |
 | v0.5, 1: small fixes | Done with the fake agent |
 | v0.5, 2: decision screen | Done with the fake agent |
 | v0.5, 3: fast setup and ports | Done with the fake agent. Copy-on-write tested by hand on Btrfs |
@@ -39,7 +40,7 @@ State on 27 December 2026:
 - **The fake agent is in `examples/`, not `tests/`.** Cargo runs every file in `tests/` as a test.
 - **`config.rs` starts here.** No step in the roadmap names it. The tests need it to use the fake agent.
 - **twinpatch changes the permission mode of an agent.** The pinned Claude adapter starts in `auto` and the Codex adapter in `agent`. In both, the agent decides many permissions by itself. twinpatch switches to `default` (Claude) or `workspace-write` (Codex), where the user decides. It warns if it does not know the modes of an agent.
-- **A "guard" process starts every agent** (`src/process.rs`). It stops the agent even if twinpatch is killed hard. It also lets each agent start inside its own folder.
+- **A "guard" process starts every agent** (`src/process.rs`). It stops the agent even if twinpatch is killed hard. When its program ends, it always stops everything else in its group. It does not trust that twinpatch does this, because a program that was killed still looks alive for a few milliseconds. It also lets each agent start inside its own folder.
 - **No `serde_json` dependency.** PLAN.md does not list it, and AGENTS.md says to ask first. JSON uses the value type that the ACP crate already makes public.
 
 ### Step 3
@@ -112,6 +113,17 @@ State on 27 December 2026:
 - **In the terminal screen you can apply a result before the cross-tests end.** This stops them, and they are saved as "not comparable".
 - **No answer to "Did the cross-tests change your choice?" is not a "no".** `stats` counts only clear answers.
 
+### Step 7c, part 1: demo
+
+- **`twinpatch demo` is a normal race with other settings.** It makes a temporary project and starts twinpatch a second time in it. The second one gets its own folders for history and worktrees, so your statistics do not change.
+- **The settings of the demo are in the program, not in a file.** So the demo can never start a real agent.
+- **The two fake agents of the demo are in `src/demo.rs`** and play a fixed story. `examples/fake_agent.rs` stays for the tests, because it can also crash, hang and delete files.
+- **The ACP crate has the feature `stdio` now,** so that a fake agent can talk over stdin and stdout. It adds three small crates to the program: `blocking`, `piper` and `atomic-waker`.
+- **`scripts/demo.sh` is gone.** `twinpatch demo` tells the same story.
+- **A failed cross-test comes first, in simple words.** The sentence never says that an agent is wrong, because the test can be wrong.
+- **The last page says `git commit -a`,** not only `git commit`. twinpatch stages nothing, so without `-a` git has nothing to commit.
+- **twinpatch stops the agents before it shows the last page.** So no agent uses credits while you read. After Ctrl+C there is no last page.
+
 ### v0.5, 1: small fixes
 
 - **"Invalid API key" gives a warning or an error that names the variable.** Some agents send an error. Others write a short text and stop normally. twinpatch cannot be sure about a text, so there it is only a warning.
@@ -179,4 +191,4 @@ Each of these has a test that failed before the fix.
 - **`twinpatch.toml` names commands that twinpatch runs**, like a `Makefile`. Read this file before you use twinpatch in a project from someone else. `race` and `team` show the commands before they start. `ask` does not.
 
 - The user's own Claude or Codex settings can contain "allow" rules. Then the agent does not ask, and twinpatch cannot see that.
-- A program that moves itself out of its process group can stay open after a stop.
+- A program that an agent moves into its own session can stay open after twinpatch stops. In Linux, the program `setsid` does this. twinpatch stops a whole process group, and such a program is not in the group any more. Nobody checked if a real agent does this.

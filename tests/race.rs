@@ -47,6 +47,12 @@ fn compares_two_results_and_applies_one() {
     let diff = project.git(&["diff"]);
     assert!(diff.contains("+from a") && diff.contains("+TWO"), "{diff}");
     assert_eq!(project.git(&["diff", "--cached"]), "");
+    // The last page says `git commit -a`. That includes the new file too.
+    project.git(&["commit", "-q", "-a", "-m", "result"]);
+    let files = project.git(&["show", "--name-only", "--format="]);
+    assert_eq!(files, "README.md\nhello.txt\n");
+    project.git(&["reset", "-q", "-N", "HEAD~1"]);
+
     // git cannot stash files that `git diff` shows as new, so add them first.
     project.git(&["add", "-A"]);
     project.git(&["stash", "-q"]);

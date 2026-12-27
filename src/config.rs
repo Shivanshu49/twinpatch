@@ -40,7 +40,7 @@ pub struct Project {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Race {
-    agents: Vec<String>,
+    pub agents: Vec<String>,
     /// The time limit for the setup, and also for each agent.
     timeout_minutes: f64,
 }

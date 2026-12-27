@@ -112,6 +112,25 @@ The owner added this step on 27 December 2026.
 
 **Done when** three real races had cross-tests, and you know if they changed your choice (`twinpatch stats`).
 
+## Step 7c. Guided mode
+
+The owner added this step on 27 December 2026. It is for people who use twinpatch for the first time. Build one part at a time:
+
+1. `twinpatch demo`: a full race with two built-in fake agents in a temporary project. It has one permission question and one cross-test failure. Say "DEMO" on every screen, and delete the folder at the end.
+2. Home menu: `twinpatch` without arguments offers the demo, a race and the statistics. Without a real terminal, it prints the help text. All current commands stay the same.
+3. Guided race: check the computer, suggest `twinpatch.toml`, ask for the task, show what will run, start.
+
+Later: "Fix my setup", "Ask one agent" and the mouse.
+
+Rules for all parts:
+
+- Every screen works at 80x24, shows at most five keys at the bottom, and has `?` for help. Never use only a color to show something.
+- Show a suggested file before you write it. Never run a suggested command before the user accepts it.
+- Only `src/demo.rs` can use ACP besides `src/agent.rs`, and only for the two stories of the demo.
+- In part 3, a race ignores a new, untracked `twinpatch.toml` in the project root, and nothing else. A changed, tracked one still blocks the race. If an agent also makes a `twinpatch.toml`, do not replace the file of the user. Show a clear message.
+
+**Done when** a person who never saw twinpatch finishes the demo and one real race without help.
+
 ## Step 8. Release
 
 1. Read the rules of each vendor again. Ask Anthropic about your use (PLAN.md section 9).

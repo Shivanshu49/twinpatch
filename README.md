@@ -70,7 +70,9 @@ cargo install --locked --path .
 
 ## Quick start
 
-Go to a git project that has a commit and no uncommitted changes.
+`twinpatch demo` shows a full race with two fake agents. It needs no sign-in and uses no credits. It works in a temporary folder, and deletes it at the end.
+
+For a real race, go to a git project that has a commit and no uncommitted changes.
 
 ```bash
 twinpatch init      # makes twinpatch.toml. Open it and set `setup` and `check`
@@ -78,7 +80,7 @@ git add twinpatch.toml && git commit -m "Add twinpatch.toml"
 twinpatch race "Add pagination to GET /orders"
 ```
 
-`check` is the command that decides pass or fail, for example `npm test`. After you apply a result, read it with `git diff` and commit it yourself.
+`check` is the command that decides pass or fail, for example `npm test`. After you apply a result, read it with `git diff` and commit it yourself, for example with `git commit -a`.
 
 If something does not work, run `twinpatch doctor`. To try one agent first, use `twinpatch ask claude "What does this project do?"`.
 
@@ -86,6 +88,7 @@ If something does not work, run `twinpatch doctor`. To try one agent first, use 
 
 | Command | What it does |
 |---|---|
+| `twinpatch demo` | Shows a race with two fake agents, without a sign-in and without credits |
 | `twinpatch init` | Makes the settings file `twinpatch.toml` |
 | `twinpatch doctor` | Looks for git, Node.js and the start command of each agent. It cannot see if you are signed in |
 | `twinpatch ask <agent> "<prompt>"` | Sends one prompt to one agent. Shows its changes, but never applies them |
@@ -108,6 +111,7 @@ What it does not protect:
 
 - **A worktree is not a sandbox.** An agent runs with your rights. It can reach other files on your computer and the network.
 - **Your own "allow" rules can skip the permission question.** If your Claude or Codex settings allow something, the agent does not ask, and twinpatch cannot see that.
+- A program that an agent moves into its own session can stay open after twinpatch stops.
 - **`setup` and `check` run on your computer,** without a sandbox. `check` also runs code that an agent wrote.
 - In a project from someone else, read `twinpatch.toml` first. twinpatch runs the commands in it.
 

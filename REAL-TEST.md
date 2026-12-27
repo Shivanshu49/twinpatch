@@ -85,6 +85,7 @@ twinpatch race "Change orders() in orders.js to orders({ limit, offset }). Witho
 3. When both are finished, the page `What is different` opens by itself. It shows no diff.
 4. Wait for `The cross-tests are finished`. Then press `t`, `d`, `c` and `Tab` to look at everything.
 5. Press `a` to apply the result that you like. The page shows which agent that is.
+6. The last page shows what changed and the next commands. Press `Enter` to close it.
 
 **Expected:** four rows in the cross-test table. A row can say `pass`, `fail`, `pass (not confirmed)` or `not comparable`. A failure is a question for you, not a mistake of twinpatch. If a cross-test failed, twinpatch asks at the end if it changed your choice.
 

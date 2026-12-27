@@ -83,6 +83,7 @@ src/
   review.rs      one agent writes, another one reviews (from v0.5)
   team.rs        runs a planner, workers and a reviewer (from v0.4)
   store.rs       saves history
+  demo.rs        a race with two built-in fake agents in a temporary project
   process.rs     starts programs so that none stays open after a crash
   ui/            plain text output, and terminal screens (from v0.2)
 examples/
@@ -93,6 +94,7 @@ tests/
   setup.rs       test of the fast setup and the ports
   decision.rs    test of the decision screen in plain text
   review.rs      full test of review mode with fake agents
+  demo.rs        full test of the demo in plain text
   team.rs        full test of team mode with fake agents
 ```
 

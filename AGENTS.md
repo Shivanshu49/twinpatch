@@ -22,6 +22,7 @@ cargo test
 
 - No `unwrap()` or `expect()` outside tests. Return errors with a clear message.
 - Keep all ACP code in `src/agent.rs`. Other files must not know the vendor.
+- One exception: `src/demo.rs` can use ACP, only for the two fake agents of `twinpatch demo`.
 - Pass program arguments as a list. Never build a shell command from a prompt, file name or agent output. Only the user's own `setup` and `check` commands may use a shell.
 - Ask before you add a dependency. Give the reason.
 - Do not add features from a later step.
