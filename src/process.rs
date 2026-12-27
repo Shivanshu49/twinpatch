@@ -27,8 +27,7 @@ pub fn guarded(
     port: u16,
     command: &[String],
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let program = std::env::current_exe()
-        .map_err(|error| format!("cannot find the twinpatch program: {error}"))?;
+    let program = this_program()?;
     let folder = folder
         .to_str()
         .ok_or("the folder name is not valid text (UTF-8)")?;
@@ -40,6 +39,11 @@ pub fn guarded(
     .to_vec();
     arguments.extend_from_slice(command);
     Ok((program, arguments))
+}
+
+/// The path of the running twinpatch, to start it a second time.
+pub fn this_program() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|error| format!("cannot find the twinpatch program: {error}"))
 }
 
 /// Finds a free port for the variable PORT. It never gives the same port two times.
@@ -86,8 +90,10 @@ pub async fn guard(parent: u32, folder: &Path, port: Option<u16>, command: &[Str
         tokio::select! {
             status = child.wait() => {
                 // The program ended, but something that it started can still be open.
-                // Normally twinpatch stops that. Without twinpatch, the guard has to do it.
                 stop_if_alone(parent).await;
+                // twinpatch can be dead here and still look alive for some milliseconds. So the
+                // guard never leaves the rest to twinpatch.
+                stop_others().await;
                 let code = status.ok().and_then(|status| status.code());
                 return ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1));
             }
@@ -106,12 +112,45 @@ async fn stop_if_alone(parent: u32) {
     }
 }
 
+/// Stops everything in the group of the guard, but not the guard itself: twinpatch still needs
+/// its exit code.
+async fn stop_others() {
+    let guard = std::process::id().to_string();
+    // A process can start a new one before it stops, so look again. The limit is for a process
+    // that the guard is not allowed to stop.
+    for _ in 0..10 {
+        let list = ps(&["-A", "-o", "pid=,ppid=,pgid=,stat="]).await;
+        let others: Vec<String> = list
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                let [process, parent, group, state] = words[..] else {
+                    return None;
+                };
+                // The only child of the guard is `ps` itself. "Z" means that a process has ended.
+                let is_other = process != guard && parent != guard && !state.starts_with('Z');
+                (group == guard && is_other).then(|| process.to_string())
+            })
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        kill("KILL", &others).await;
+    }
+}
+
 /// Sends a signal to a process group: "TERM" asks it to stop, "KILL" stops it at once.
 /// If the group is already gone, nothing happens.
 pub async fn signal_group(signal: &str, group: u32) {
-    // The "-" before the number means "the whole group".
+    kill(signal, &[format!("-{group}")]).await;
+}
+
+/// Sends a signal to processes. A number with a "-" before it means a whole group.
+pub async fn kill(signal: &str, targets: &[String]) {
     let _ = Command::new("kill")
-        .args(["-s", signal, "--", &format!("-{group}")])
+        .args(["-s", signal, "--"])
+        .args(targets)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

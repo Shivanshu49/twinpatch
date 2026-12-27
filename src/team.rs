@@ -410,13 +410,13 @@ async fn finish(
             Some("d") => screen.details(result),
             Some("a") => match project.apply(run, "team", &result.patch) {
                 Ok(()) => {
-                    screen.applied("the team");
+                    screen.the_end(Some(("the team", &result.patch)));
                     return Ok(());
                 }
                 Err(error) => screen.line(&format!("Not applied: {error}")),
             },
             None | Some("q") => {
-                screen.line("Nothing was applied.");
+                screen.the_end(None);
                 return Ok(());
             }
             Some(_) => {}

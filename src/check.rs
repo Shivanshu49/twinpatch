@@ -13,6 +13,9 @@ use crate::process;
 
 const LINES: usize = 200;
 
+/// `first_failure` starts with this if the output has an error, but no name of a test.
+pub const NO_NAME: &str = "no test name";
+
 #[derive(Clone)]
 pub struct Check {
     pub passed: bool,
@@ -149,7 +152,7 @@ fn first_failure(lines: &[&str]) -> Option<String> {
     };
     let error = find(|line| line.starts_with("error"))
         .or_else(|| find(|line| line.contains("error") || line.contains("fail")))?;
-    Some(short(&format!("no test name: {error}")))
+    Some(short(&format!("{NO_NAME}: {error}")))
 }
 
 /// Removes a time at the end, for example "limit (5 ms)" or "TestLimit (0.00s)".

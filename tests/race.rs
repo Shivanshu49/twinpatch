@@ -47,6 +47,12 @@ fn compares_two_results_and_applies_one() {
     let diff = project.git(&["diff"]);
     assert!(diff.contains("+from a") && diff.contains("+TWO"), "{diff}");
     assert_eq!(project.git(&["diff", "--cached"]), "");
+    // The last page says `git commit -a`. That includes the new file too.
+    project.git(&["commit", "-q", "-a", "-m", "result"]);
+    let files = project.git(&["show", "--name-only", "--format="]);
+    assert_eq!(files, "README.md\nhello.txt\n");
+    project.git(&["reset", "-q", "-N", "HEAD~1"]);
+
     // git cannot stash files that `git diff` shows as new, so add them first.
     project.git(&["add", "-A"]);
     project.git(&["stash", "-q"]);
@@ -329,4 +335,14 @@ fn a_git_setting_cannot_hide_a_change_of_a_submodule() {
     assert!(run.out.contains("are in your project"), "{run:?}");
     let status = ["-c", "diff.ignoreSubmodules=none", "status", "--porcelain"];
     assert_eq!(project.git(&status), " A a.txt\n D sub\n");
+}
+
+#[test]
+fn offers_no_apply_if_nobody_changed_a_file() {
+    let project = two_agents(&["say:hello"], &["say:hello"], "");
+    let run = project.run(&["race", "go"], "y\nq\n");
+    assert!(run.ok, "{run:?}");
+    assert!(run.out.contains("Nothing to apply."), "{run:?}");
+    assert!(!run.out.contains("apply one"), "{run:?}");
+    assert_clean(&project);
 }

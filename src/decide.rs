@@ -11,9 +11,13 @@ use serde::de::IgnoredAny;
 use crate::agent::{from_json, one_line};
 use crate::cross::{Cross, is_test_file};
 use crate::race::Outcome;
+use crate::ui::screen::wrap;
 use crate::workspace::{Patch, Run};
 
 pub const TITLE: &str = "What is different";
+
+/// The text fits into a terminal with 80 columns and a border.
+const WIDTH: usize = 78;
 
 /// How many names one line shows. The diff has all of them.
 const NAMES: usize = 5;
@@ -54,11 +58,15 @@ pub fn summary(run: &Run, outcomes: &[&Outcome], cross: Option<&Cross<'_>>) -> S
 
     let width = lines.iter().map(|(title, _)| title.len()).max();
     let width = width.unwrap_or(0) + 2;
-    let mut text = String::new();
+    let mut text = cross
+        .map(|cross| cross.explain(outcomes))
+        .unwrap_or_default();
     let mut last = "";
     for (title, value) in &lines {
         // The same title comes only one time.
         let shown = if title == last { "" } else { title };
+        // A long value continues in the same column.
+        let value = wrap(value, WIDTH.saturating_sub(width)).join(&format!("\n{:width$}", ""));
         text += &format!("{shown:<width$}{value}\n");
         last = title;
     }

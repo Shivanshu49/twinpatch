@@ -4,19 +4,17 @@ version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Give one coding task to two AI agents, compare the results, keep the better one."
+license = "MIT"
 publish = false # Step 8 of ROADMAP.md decides about a release.
 
 [dependencies]
-agent-client-protocol = { version = "5.10", features = ["process"] }
+# "stdio" is for the fake agents of the demo and the tests. They talk over stdin and stdout.
+agent-client-protocol = { version = "5.10", features = ["process", "stdio"] }
 clap = { version = "4.6", features = ["derive"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
-
-[dev-dependencies]
-# The fake agent (examples/fake_agent.rs) talks over its own stdin and stdout.
-agent-client-protocol = { version = "5.10", features = ["process", "stdio"] }
 
 # AGENTS.md: no unwrap() or expect() outside tests. This makes clippy check it.
 [lints.clippy]

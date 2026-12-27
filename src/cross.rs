@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::agent::{Events, Stop};
-use crate::check::Check;
+use crate::check::{Check, NO_NAME};
 use crate::config::Config;
 use crate::race::{Outcome, Racer, Task};
 use crate::workspace::Run;
@@ -203,12 +203,32 @@ impl<'a> Cross<'a> {
         self.rows.iter().any(|row| row.failure().is_some())
     }
 
+    /// Each failure in a mixed row in simple words, for the decision screen. The test can be
+    /// wrong too, so this never says that an agent is wrong.
+    pub fn explain(&self, outcomes: &[&Outcome]) -> String {
+        let mut text = String::new();
+        for row in &self.rows {
+            if let Some(check) = row.failure() {
+                let (writer, other) = (&outcomes[row.tests].name, &outcomes[row.code].name);
+                let test = check.first_failure.as_deref();
+                // Without a name, this is only a line of the output. The details below show it.
+                let test = test.filter(|test| !test.starts_with(NO_NAME));
+                let test = test.map(|test| format!(": {test}")).unwrap_or_default();
+                text += &format!("{other} fails a test that {writer} wrote{test}.\n");
+            }
+        }
+        if !text.is_empty() {
+            text += "Look at both diffs and decide who is right.\n\n";
+        }
+        text
+    }
+
     /// One line for each failure in a mixed row, for the decision screen.
     pub fn differences(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for row in &self.rows {
             if let Some(check) = row.failure() {
-                let name = check.first_failure.as_deref().unwrap_or("no test name");
+                let name = check.first_failure.as_deref().unwrap_or(NO_NAME);
                 let hint = if misses_a_name(&check.output) {
                     " (may be a different name)"
                 } else {

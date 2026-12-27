@@ -55,8 +55,20 @@ fn shows_cross_test_failures() {
     let b: &[&str] = &["write:app.txt=b", "write:tests/b_test.sh=true"];
     let text = decide(&project(a, b, check));
     has(&text, &["a tests on b: fail (1), tests/a_test.sh"]);
+    // The simple words come first. They blame nobody.
+    let simple = "b fails a test that a wrote: tests/a_test.sh.\n\
+                  Look at both diffs and decide who is right.\n\nTests ";
+    assert!(text.starts_with(simple), "{text}");
     // A cross-test without a problem is not a difference.
     assert!(!text.contains("b tests on a"), "{text}");
+
+    // Without the name of a test, the sentence does not invent one.
+    let no_name =
+        r#"check = 'for t in tests/*.sh; do sh "$t" || { echo "error: broken"; exit 1; }; done'"#;
+    let text = decide(&project(a, b, no_name));
+    let simple = "b fails a test that a wrote.\nLook at both diffs";
+    assert!(text.starts_with(simple), "{text}");
+    has(&text, &["fail (1), no test name: error: broken"]);
 
     let run = project(a, b, check).run(&["race", "--no-cross", "go"], "y\nq\n");
     assert!(!decision(&run).to_lowercase().contains("cross"), "{run:?}");

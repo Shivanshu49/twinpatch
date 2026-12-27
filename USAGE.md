@@ -1,13 +1,22 @@
 # How to use twinpatch
 
-> These commands work with the fake agent of the tests. **Nobody tried them with a real agent yet.** Use a test project first. Open problems are in [PROGRESS.md](PROGRESS.md).
+> **Early version.** Tested with real Claude Code: `ask`, the permission question, and that the project stays unchanged. Tested only with the fake agent of the tests: race, cross-tests, review and team. Codex has not finished a task yet. Use a test project first. Open problems are in [PROGRESS.md](PROGRESS.md).
 
 ## Before you start
 
-1. Install git, Node.js and Rust 1.88 or newer.
+1. Use Linux. Install git, Node.js 22 or newer, and Rust 1.88 or newer.
 2. Install and sign in to each agent with its own official command.
-3. Install twinpatch from this folder: `cargo install --path .`
-4. Go to a git project with no uncommitted changes.
+3. Install twinpatch from this folder: `cargo install --locked --path .`
+4. Go to a git project that has a commit and no uncommitted changes.
+
+## Try the demo
+
+```bash
+twinpatch demo
+twinpatch demo --plain    # text only, no screen
+```
+
+The demo is a full race with two fake agents. It takes about 30 seconds. You answer one permission question, and you see one cross-test that fails. It needs no sign-in, no Node.js and no network, and it uses no credits. You can start it in any folder. It works in its own temporary folder, which is deleted at the end. Your projects and your statistics do not change.
 
 ## Set up (v0.1)
 
@@ -39,6 +48,8 @@ Never put an API key or token in this file. Commit the file before you start a r
 twinpatch runs the commands in this file. In a project from someone else, read the file first.
 
 `timeout_minutes` also counts the time in which an agent waits for your answer.
+
+`setup` and `check` cannot leave a server running. When such a command ends, twinpatch stops everything that it started. If your tests need a server, start it inside `check`.
 
 ### Fast setup
 
@@ -101,7 +112,10 @@ Above the menu, twinpatch shows only what is different. Example, with invented r
 
 ```text
 What is different
-Tests           claude pass, codex fail (2)
+codex fails a test that claude wrote: orders > rejects limit 0.
+Look at both diffs and decide who is right.
+
+Tests           claude pass, codex pass
 Cross-tests     claude tests on codex: fail (1), orders > rejects limit 0
 Only claude     src/orders/page.ts, tests/page.test.ts
 Only codex      package-lock.json, src/orders/orders.ts
@@ -110,12 +124,13 @@ Risk of codex   deleted test file: tests/old.test.ts
                 lock file: package-lock.json
 ```
 
+- The first sentence is there only if a cross-test failed. The test can be wrong too, so read it before you decide.
 - "Only claude" are the files that only claude changed. A long list is cut. The diff has all files.
 - A risk is a place to look at, not a mistake. twinpatch knows: new dependency, changed dependency file, deleted test file, fewer tests, skipped test, CI, lock file, config, and a very large diff (1000 lines or more).
 - The risks are a guess from file names and changed lines. "No risk was found" is not a promise.
 - You see a full diff only if you ask for it.
 
-After you apply a result, read it with `git diff`. Then commit it yourself.
+After you apply a result, the last page shows what changed. Nothing is committed. Read the changes with `git diff`. Then commit them yourself, for example with `git commit -a`. A `git commit` without `-a` has nothing to commit, because twinpatch does not stage the changes.
 
 To put it away instead, use `git add -A` and then `git stash`. Without `git add -A`, git refuses to stash the new files.
 
@@ -149,6 +164,8 @@ If a cross-test failed and you apply a result, twinpatch asks if the cross-tests
 
 ## Terminal screen (v0.2)
 
+The last line of the screen shows only the keys that are useful now. `?` shows all of them. A `>` marks the active agent.
+
 | Key | Action |
 |---|---|
 | `Tab` | Go to the other agent |
@@ -158,6 +175,8 @@ If a cross-test failed and you apply a result, twinpatch asks if the cross-tests
 | `t` | Show the cross-tests |
 | `a` | Apply this result, when no agent is working any more. This also stops the cross-tests |
 | `x` | Stop this agent |
+| `?` | Show all keys |
+| `Esc` | Close a page |
 | `q` | Quit and clean up. Press it twice, because it deletes the results |
 
 ## Review mode (v0.5)
@@ -184,7 +203,7 @@ twinpatch stats --project
 
 With fewer than 10 races, the result is only a hint.
 
-twinpatch saves names and numbers of each race on your computer, in `~/.local/share/twinpatch/history.jsonl`. Of the cross-tests it saves only the four results (pass, fail or not comparable) and your answer. It saves your prompt and the code only if you want that:
+twinpatch saves names and numbers of each race on your computer, and the path of the project folder, in `~/.local/share/twinpatch/history.jsonl`. Of the cross-tests it saves only the four results (pass, pass (not confirmed), fail or not comparable) and your answer. It saves your prompt and the code only if you want that:
 
 ```toml
 [history]
@@ -219,7 +238,7 @@ twinpatch team "Build the orders page with filters and export"
 4. twinpatch runs the check of your project on the whole result, and the reviewer reads it.
 5. You see the result as one diff. Apply it or keep none.
 
-The planner and the reviewer cannot change your project. A check from the planner does not run in a shell, so it is one program with simple arguments, for example `npm test -- orders`.
+The planner and the reviewer must only read. twinpatch answers all their permission questions with "no" and throws away what they change in their worktree. But a worktree is not a sandbox: if your own settings allow something, the agent does not ask. A check from the planner does not run in a shell, so it is one program with simple arguments, for example `npm test -- orders`.
 
 ## Clean up
 

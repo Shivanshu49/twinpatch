@@ -6,6 +6,7 @@ mod config;
 mod copy;
 mod cross;
 mod decide;
+mod demo;
 mod process;
 mod race;
 mod review;
@@ -27,7 +28,7 @@ use config::Config;
 use cross::Cross;
 use race::{Outcome, Racer, Task};
 use ui::plain::Plain;
-use ui::screen::End;
+use ui::screen::Window;
 use workspace::{Project, Run};
 
 /// Give one coding task to two AI agents, compare the results, keep the better one.
@@ -40,6 +41,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Try a race with two fake agents, without a sign-in and without credits
+    Demo {
+        /// Use plain text also in a terminal, without the full screen
+        #[arg(long)]
+        plain: bool,
+        /// Internal: the race of the demo, in its temporary project
+        #[arg(long, hide = true)]
+        inside: bool,
+    },
+    /// Internal: one of the two fake agents of the demo
+    #[command(hide = true)]
+    DemoAgent { name: String },
     /// Make the settings file twinpatch.toml
     Init,
     /// Check git, Node.js and each agent
@@ -95,13 +108,22 @@ async fn main() -> ExitCode {
             command,
             run: _, // Only visible in the process list, so that a run can be found there.
         } => return process::guard(parent, &folder, port, &command).await,
+        Command::Demo {
+            plain,
+            inside: false,
+        } => match start_demo(plain).await {
+            Ok(code) => return code,
+            Err(error) => Err(error),
+        },
+        Command::Demo { plain, .. } => race(demo::TASK, plain, true, true).await,
+        Command::DemoAgent { name } => demo::agent(&name).await,
         Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Race {
             task,
             plain,
             no_cross,
-        } => race(&task, plain, !no_cross).await,
+        } => race(&task, plain, !no_cross, false).await,
         Command::Review { task } => review(&task).await,
         Command::Team { goal } => team(&goal).await,
         Command::Stats { project } => stats(project),
@@ -214,27 +236,51 @@ fn find_program(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String> {
-    let (project, config) = open_project()?;
+async fn start_demo(plain: bool) -> Result<ExitCode, String> {
+    demo::run(plain, stop_on_signal()?).await
+}
+
+async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Result<(), String> {
+    let (project, mut config) = open_project()?;
+    if demo {
+        config = demo::settings()?;
+    }
     let names = config.racers()?;
     project.check_clean()?;
 
+    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut screen = Plain::default();
-    screen.line("A race uses about double the credits, because two agents do the same work.");
-    if cross_tests {
-        screen.line(
-            "After that, cross-tests can run setup and check up to two more times. \
-             They use no credits. Turn them off with --no-cross.",
-        );
-    }
-    screen.commands(&config, &names)?;
-    match store::advice(&project.root, &names) {
-        Ok(text) => screen.line(&text),
-        Err(error) => eprintln!("warning: {error}"),
-    }
+    screen.demo = demo;
     let stop = stop_on_signal()?;
-    if !confirm_start(&mut screen, "Start the race?", &stop).await? {
-        return Ok(());
+    let mut window = None;
+    if demo && is_terminal && !plain {
+        if !window.insert(Window::open()?).start_demo(&stop).await? {
+            return Ok(());
+        }
+    } else if demo {
+        screen.line(demo::INTRO);
+        if !confirm_start(&mut screen, "Start the demo?", &stop).await? {
+            return Ok(());
+        }
+    } else {
+        screen.line("A race uses about double the credits, because two agents do the same work.");
+        if cross_tests {
+            screen.line(
+                "After that, cross-tests can run setup and check up to two more times. \
+                 They use no credits. Turn them off with --no-cross.",
+            );
+        }
+        screen.commands(&config, &names)?;
+        match store::advice(&project.root, &names) {
+            Ok(text) => screen.line(&text),
+            Err(error) => eprintln!("warning: {error}"),
+        }
+        if !confirm_start(&mut screen, "Start the race?", &stop).await? {
+            return Ok(());
+        }
+        if is_terminal && !plain {
+            window = Some(Window::open()?);
+        }
     }
 
     let mut run = Run::create(&project)?;
@@ -252,18 +298,38 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String
     let mut cross = Cross::new(&run, &config, stop.clone(), cross_tests);
 
     let mut outcomes = Vec::new();
-    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let result = if is_terminal && !plain {
-        let end = ui::screen::race(
-            &project,
-            &mut cross,
-            prompt,
-            &mut racers,
-            events,
-            stop.clone(),
-            &mut outcomes,
-        )
-        .await;
+    let result = if let Some(mut window) = window {
+        let title = agent::one_line(&format!("{}{prompt}", if demo { "DEMO  " } else { "" }));
+        let end = window
+            .race(
+                &project,
+                &mut cross,
+                &title,
+                &mut racers,
+                events,
+                stop.clone(),
+                &mut outcomes,
+            )
+            .await;
+        // Stop them before the last page, so that no agent works while the user reads.
+        for racer in &racers {
+            racer.stop();
+        }
+        let end = end.map(|end| {
+            let applied = outcomes
+                .iter()
+                .find(|o| Some(&o.name) == end.applied.as_ref());
+            let text = ui::the_end(applied.map(|o| (o.name.as_str(), &o.patch)), demo);
+            let error = end.error.as_ref().map(|error| format!("{error}\n\n"));
+            (error.unwrap_or_default() + &text, end)
+        });
+        if let Ok((text, end)) = &end
+            && !end.at_once
+        {
+            // An error is not important here, because the same text comes again below.
+            let _ = window.end(&title, text, &stop).await;
+        }
+        drop(window);
         for racer in racers {
             println!("Stopping {}...", racer.name);
             racer.stop();
@@ -271,18 +337,9 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String
         }
         cross.end();
         screen.line(&format!("{}\n{}", ui::table(&outcomes), cross.table()));
-        end.map(|end| match end {
-            End::Applied(name) => {
-                screen.applied(&name);
-                Some(name)
-            }
-            End::Quit(error) => {
-                if let Some(error) = error {
-                    screen.line(&error);
-                }
-                screen.line("Nothing was applied.");
-                None
-            }
+        end.map(|(text, end)| {
+            screen.line(text.trim_end());
+            end.applied
         })
     } else {
         let finish = async {
@@ -294,7 +351,8 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String
         compare(&mut screen, &project, &outcomes, &mut cross, stop.clone()).await
     };
     let mut changed_choice = None;
-    if matches!(result, Ok(Some(_))) && cross.found_difference() {
+    // The history of the demo is deleted, so its answer would be useless.
+    if matches!(result, Ok(Some(_))) && cross.found_difference() && !demo {
         // The result is already in the project, so Ctrl+C only skips this question.
         changed_choice = tokio::select! {
             answer = screen.ask_about_cross_tests() => answer,

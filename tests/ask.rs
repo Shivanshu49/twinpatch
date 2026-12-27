@@ -2,9 +2,11 @@
 #![allow(clippy::unwrap_used)]
 mod common;
 
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::time::Duration;
 
-use common::{Project, finish, is_running, read_pids, send_signal, wait_until};
+use common::{Project, TWINPATCH, finish, is_running, read_pids, send_signal, wait_until};
 
 #[test]
 fn prints_the_answer() {
@@ -128,6 +130,25 @@ fn ctrl_c_leaves_no_process() {
             wait_until("agent process ends", || !is_running(pid));
         }
     }
+}
+
+#[test]
+fn the_guard_leaves_nothing_open_even_if_twinpatch_looks_alive() {
+    // After a hard kill, the system shows twinpatch as running for a few more milliseconds. If the
+    // agent ends in this short time, only the guard can stop the rest. Here the test takes the
+    // place of that twinpatch: it is alive, but it stops nothing.
+    let me = std::process::id().to_string();
+    let output = Command::new(TWINPATCH)
+        .args(["guard", "--parent", &me, "--run", "r-test"])
+        .args(["--folder", "/", "--", "sh", "-c"])
+        .arg("sleep 60 >/dev/null 2>&1 & echo $!; exit 7")
+        .process_group(0)
+        .output()
+        .unwrap();
+    // The exit code decides pass or fail, so it must stay the same.
+    assert_eq!(output.status.code(), Some(7));
+    let left = String::from_utf8(output.stdout).unwrap();
+    wait_until("the rest ends", || !is_running(left.trim()));
 }
 
 #[test]

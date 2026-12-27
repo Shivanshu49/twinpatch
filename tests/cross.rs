@@ -101,6 +101,10 @@ fn with_the_same_path_the_file_of_the_tester_wins() {
     );
     assert_eq!(row(&run, "a", "b"), pair("fail (1)", "tests/x_test.sh"));
     assert_eq!(row(&run, "b", "a"), pair("fail (1)", "tests/x_test.sh"));
+    let simple = "b fails a test that a wrote: tests/x_test.sh.\n\
+                  a fails a test that b wrote: tests/x_test.sh.\n\
+                  Look at both diffs and decide who is right.\n";
+    assert!(run.out.contains(simple), "{run:?}");
 }
 
 #[test]

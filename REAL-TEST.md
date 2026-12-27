@@ -1,6 +1,18 @@
 # Test with real Claude and Codex
 
-Ten commands, in this order. Until now, only a fake agent tested twinpatch.
+Ten commands, in this order.
+
+**Results until now** (27 December 2026)
+
+| Commands | Result |
+|---|---|
+| 3. Ask | Passed with Claude. The project stayed unchanged |
+| 4. Permission question for Codex | Not possible yet. Codex refused the models `gpt-6.3-astra` and `gpt-6.2-sol` on a ChatGPT account |
+| 5. Permission question for Claude | Passed. The project stayed unchanged |
+| 6 to 8. Race, cross-tests and review | No real test yet |
+| 9 and 10. Ctrl+C, and nothing is left | Only a part: Ctrl+C stopped Claude, but not in a race. Nobody confirmed that no process stayed open |
+
+Team mode has no command here and no real test yet. Commands 4, 6, 8 and 9 need a Codex that works.
 
 **Before you start**
 
@@ -73,6 +85,7 @@ twinpatch race "Change orders() in orders.js to orders({ limit, offset }). Witho
 3. When both are finished, the page `What is different` opens by itself. It shows no diff.
 4. Wait for `The cross-tests are finished`. Then press `t`, `d`, `c` and `Tab` to look at everything.
 5. Press `a` to apply the result that you like. The page shows which agent that is.
+6. The last page shows what changed and the next commands. Press `Enter` to close it.
 
 **Expected:** four rows in the cross-test table. A row can say `pass`, `fail`, `pass (not confirmed)` or `not comparable`. A failure is a question for you, not a mistake of twinpatch. If a cross-test failed, twinpatch asks at the end if it changed your choice.
 
