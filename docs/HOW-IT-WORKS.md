@@ -1,8 +1,6 @@
 # How it works
 
-Open `how-it-works.excalidraw` at https://excalidraw.com (menu, then Open) to edit the diagram.
-
-![Diagram](how-it-works.png)
+> The file [how-it-works.excalidraw](how-it-works.excalidraw) is an old diagram. It is older than v0.5 and does not show cross-tests or review mode. This text is newer.
 
 ## Race mode
 
@@ -16,7 +14,7 @@ Open `how-it-works.excalidraw` at https://excalidraw.com (menu, then Open) to ed
 8. You pick one. twinpatch applies its diff to your branch and leaves it uncommitted.
 9. twinpatch saves the result, so that you can later see which agent wins on your projects.
 
-## Team mode (later)
+## Team mode
 
 1. You give a big goal.
 2. A strong model reads the project and writes a task list. It cannot change files.

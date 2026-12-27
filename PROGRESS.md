@@ -1,10 +1,25 @@
 # Progress
 
-Branch `build/v0.5`. Everything here was tested only with the fake agent, never with a real one. The next step is [REAL-TEST.md](REAL-TEST.md).
+Branch `build/v0.5`. Most parts were tested only with the fake agent. The next step is the rest of [REAL-TEST.md](REAL-TEST.md).
+
+## Tests with real agents
+
+State on 27 December 2026:
+
+| Test | Result |
+|---|---|
+| `ask` with real Claude Code | Passed |
+| Permission question with real Claude Code | Passed |
+| The project stays unchanged | Passed |
+| Ctrl+C with real Claude Code | Claude stopped. Not confirmed that no process stayed open |
+| Codex | No task finished. It refused the models `gpt-6.3-astra` and `gpt-6.2-sol` on the ChatGPT account of the owner |
+| Race, cross-tests, review and team | No real test yet |
+
+## Steps
 
 | Step | Status |
 |---|---|
-| 2. Talk to one agent | Done with the fake agent. The check with real Claude Code is open |
+| 2. Talk to one agent | Done with the fake agent and with real Claude Code. Open: confirm that Ctrl+C leaves no real agent process open |
 | 3. Worktree, diff, check | Done |
 | 4. Race (v0.1) | Done with the fake agent. Three real tasks are open |
 | 5. Terminal screen (v0.2) | Done with the fake agent |
@@ -150,6 +165,10 @@ Each of these has a test that failed before the fix.
 - **One old test could wait forever,** because it did not read the output of twinpatch while it waited. Linux can give a pipe only 4 KB of space. The test now reads the output. Its checks are the same.
 
 ## Open problems
+
+- **Codex has not finished a task yet.** It refused the models `gpt-6.3-astra` and `gpt-6.2-sol` on a ChatGPT account. Until this works, a real race between Claude and Codex is not possible.
+
+- **Nobody confirmed that Ctrl+C leaves no process of a real agent open.** The tests confirm it only for the fake agent. Command 10 in REAL-TEST.md checks this.
 
 - **A copied test can pass without running,** if your check has a fixed list of test files. twinpatch says "pass (not confirmed)" then. But if the output names the file for another reason, it says "pass".
 

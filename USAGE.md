@@ -1,13 +1,13 @@
 # How to use twinpatch
 
-> These commands work with the fake agent of the tests. **Nobody tried them with a real agent yet.** Use a test project first. Open problems are in [PROGRESS.md](PROGRESS.md).
+> **Early version.** Tested with real Claude Code: `ask`, the permission question, and that the project stays unchanged. Tested only with the fake agent of the tests: race, cross-tests, review and team. Codex has not finished a task yet. Use a test project first. Open problems are in [PROGRESS.md](PROGRESS.md).
 
 ## Before you start
 
-1. Install git, Node.js and Rust 1.88 or newer.
+1. Use Linux. Install git, Node.js 22 or newer, and Rust 1.88 or newer.
 2. Install and sign in to each agent with its own official command.
-3. Install twinpatch from this folder: `cargo install --path .`
-4. Go to a git project with no uncommitted changes.
+3. Install twinpatch from this folder: `cargo install --locked --path .`
+4. Go to a git project that has a commit and no uncommitted changes.
 
 ## Set up (v0.1)
 
@@ -184,7 +184,7 @@ twinpatch stats --project
 
 With fewer than 10 races, the result is only a hint.
 
-twinpatch saves names and numbers of each race on your computer, in `~/.local/share/twinpatch/history.jsonl`. Of the cross-tests it saves only the four results (pass, fail or not comparable) and your answer. It saves your prompt and the code only if you want that:
+twinpatch saves names and numbers of each race on your computer, and the path of the project folder, in `~/.local/share/twinpatch/history.jsonl`. Of the cross-tests it saves only the four results (pass, pass (not confirmed), fail or not comparable) and your answer. It saves your prompt and the code only if you want that:
 
 ```toml
 [history]
@@ -219,7 +219,7 @@ twinpatch team "Build the orders page with filters and export"
 4. twinpatch runs the check of your project on the whole result, and the reviewer reads it.
 5. You see the result as one diff. Apply it or keep none.
 
-The planner and the reviewer cannot change your project. A check from the planner does not run in a shell, so it is one program with simple arguments, for example `npm test -- orders`.
+The planner and the reviewer must only read. twinpatch answers all their permission questions with "no" and throws away what they change in their worktree. But a worktree is not a sandbox: if your own settings allow something, the agent does not ask. A check from the planner does not run in a shell, so it is one program with simple arguments, for example `npm test -- orders`.
 
 ## Clean up
 
