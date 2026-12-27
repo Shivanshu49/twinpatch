@@ -14,7 +14,7 @@ use crate::agent::{self, Cost};
 use crate::config::History;
 use crate::race::Outcome;
 use crate::ui::duration;
-use crate::workspace::{make_folder, user_folder};
+use crate::workspace::{Run, make_folder, user_folder};
 
 /// One race in the history.
 #[derive(Deserialize, Serialize)]
@@ -29,6 +29,13 @@ struct Race {
     /// Only if the user turned on `save_prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
+    /// The cross-tests: "pass", "fail" or "not comparable" for A on A, A on B, B on A and B on B.
+    /// A and B are in the same order as in `agents`. Empty if there were no cross-tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cross: Vec<String>,
+    /// If the cross-tests changed the choice of the user. Only if the user answered this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cross_changed_choice: Option<bool>,
 }
 
 /// One agent in a race.
@@ -55,11 +62,12 @@ fn file() -> Result<PathBuf, String> {
 /// Adds one race to the end of the file.
 pub fn save(
     settings: &History,
-    run: &str,
-    project: &Path,
+    run: &Run,
     prompt: &str,
     outcomes: &[Outcome],
     winner: Option<&str>,
+    cross: Vec<String>,
+    cross_changed_choice: Option<bool>,
 ) -> Result<(), String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let entry = |outcome: &Outcome| Entry {
@@ -75,11 +83,13 @@ pub fn save(
     };
     let race = Race {
         time: now.unwrap_or_default().as_secs(),
-        run: run.into(),
-        project: project.display().to_string(),
+        run: run.id.clone(),
+        project: run.project.display().to_string(),
         winner: winner.map(String::from),
         agents: outcomes.iter().map(entry).collect(),
         prompt: settings.save_prompt.then(|| prompt.into()),
+        cross,
+        cross_changed_choice,
     };
     let line = agent::to_json(&race)? + "\n";
 
@@ -181,6 +191,13 @@ pub fn stats(project: Option<&Path>) -> Result<(), String> {
             &duration(Duration::from_secs(average)),
             &total_cost(&numbers.costs, numbers.races as usize),
         ]);
+    }
+    let answers = races.iter().filter_map(|race| race.cross_changed_choice);
+    let answers: Vec<bool> = answers.collect();
+    if !answers.is_empty() {
+        let changed = answers.iter().filter(|changed| **changed).count();
+        let total = answers.len();
+        println!("\nCross-tests changed your choice: {changed} of {total} answers");
     }
     if races.len() < 10 {
         println!("\nWith fewer than 10 races, this is only a hint.");

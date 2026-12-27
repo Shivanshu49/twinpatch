@@ -225,6 +225,11 @@ impl Turn {
                 std::fs::remove_file(self.state.folder.join(value)).unwrap();
                 Ok(())
             }
+            "link" => {
+                let (path, target) = value.split_once('=').unwrap();
+                std::os::unix::fs::symlink(target, self.state.folder.join(path)).unwrap();
+                Ok(())
+            }
             "binary" => {
                 std::fs::write(self.state.folder.join(value), [0, 159, 255, 10, 0]).unwrap();
                 Ok(())

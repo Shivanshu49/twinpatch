@@ -132,7 +132,7 @@ pub fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
 pub struct Run {
     pub id: String,
     pub folder: PathBuf,
-    project: PathBuf,
+    pub project: PathBuf,
     /// The commit of the project when the run started.
     pub base: String,
     removed: bool,
@@ -217,6 +217,15 @@ impl Run {
         })
     }
 
+    /// The content of a file in a commit or a tree. It is empty if there is no such file.
+    pub fn read(&self, tree: &str, file: &str) -> String {
+        let content = git(
+            &self.project,
+            &["cat-file", "blob", &format!("{tree}:{file}")],
+        );
+        String::from_utf8_lossy(&content.unwrap_or_default()).into_owned()
+    }
+
     /// Removes the worktrees, the branches and the folder.
     pub fn remove(&mut self) -> Result<(), String> {
         self.removed = true;
@@ -291,16 +300,51 @@ impl Worktree {
     /// Remembers the current files, so that the diff shows only what comes later.
     /// Call it again after the setup command, because that can make files too.
     pub fn mark_start(&mut self) -> Result<(), String> {
+        self.start = self.save()?;
+        Ok(())
+    }
+
+    /// Saves all current files in git and returns the ID of their "tree".
+    fn save(&self) -> Result<String, String> {
         self.git(&["add", "-A"])?;
         let tree = self.git(&["write-tree"])?;
-        self.start = String::from_utf8_lossy(&tree).trim().to_string();
-        Ok(())
+        Ok(String::from_utf8_lossy(&tree).trim().to_string())
     }
 
     /// Everything that changed since `mark_start`, including new files.
     pub fn diff(&self) -> Result<Patch, String> {
-        self.git(&["add", "-A"])?;
-        Patch::read(|arguments| self.git(&[arguments, &["--cached", self.start.as_str()]].concat()))
+        let tree = self.save()?;
+        let patch =
+            Patch::read(|arguments| self.git(&[arguments, &[&self.start, &tree]].concat()))?;
+        Ok(Patch { tree, ..patch })
+    }
+
+    /// Makes the files here the same as in the tree `code`. Then it copies the files `tests` from
+    /// the tree `other` on top. If both have the same path, the copy wins.
+    ///
+    /// git does the copying, and it never follows a link: it copies a link as a link, and it
+    /// replaces a link that is in the way. A link or a file in the place of a folder is an error,
+    /// because git would replace that too, and then a part of `code` would be missing.
+    pub fn fill(&self, code: &str, other: &str, tests: &[&str]) -> Result<(), String> {
+        self.git(&["read-tree", "--reset", "-u", code])?;
+        for file in tests {
+            let path = Path::new(file);
+            // `symlink_metadata` looks at a link itself, not at its target.
+            let is_folder = |path: &Path| {
+                let data = self.folder.join(path).symlink_metadata();
+                data.ok().map(|data| data.is_dir())
+            };
+            let blocked = path
+                .ancestors()
+                .skip(1)
+                .any(|p| is_folder(p) == Some(false));
+            if blocked || is_folder(path) == Some(true) {
+                return Err(format!("cannot copy {}", crate::agent::one_line(file)));
+            }
+        }
+        // The names are exact. Without the first option, "[id].test.ts" would be a pattern.
+        let checkout = ["--literal-pathspecs", "checkout", "-q", other, "--"];
+        self.git(&[&checkout, tests].concat()).map(drop)
     }
 
     /// The git folder is given directly. The file `.git` in the worktree is not used, because an
@@ -321,6 +365,10 @@ pub struct Patch {
     /// The same for people, without control codes and without the content of binary files.
     pub text: String,
     pub files: Vec<String>,
+    /// The files that are new or changed. Deleted files are only in `files`.
+    pub kept: Vec<String>,
+    /// The ID of the git "tree" with all files after the work. Empty for a combined patch.
+    pub tree: String,
     pub added: u64,
     pub removed: u64,
 }
@@ -355,6 +403,10 @@ impl Patch {
                 patch.files.push(path.to_string());
             }
         }
+        // "d" leaves out the deleted files.
+        let kept = diff(&["--name-only", "-z", "--diff-filter=d"])?;
+        let kept = String::from_utf8_lossy(&kept).into_owned();
+        patch.kept = kept.split_terminator('\0').map(String::from).collect();
         Ok(patch)
     }
 }

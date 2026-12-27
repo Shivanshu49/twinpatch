@@ -24,6 +24,8 @@ pub struct Task {
     pub check: Option<Vec<String>>,
     /// Run the check also if the agent changed nothing.
     pub check_always: bool,
+    /// Do not start an agent. Run only setup and check, on files that are already there.
+    no_agent: bool,
     command: String,
     run: String,
     worktree: Worktree,
@@ -107,6 +109,7 @@ impl Task {
             setup: config.project.setup.as_deref().map(check::shell),
             check: config.project.check.as_deref().map(check::shell),
             check_always: false,
+            no_agent: false,
             command: config.agent(agent)?.command.clone(),
             run: run.id.clone(),
             worktree: run.worktree(name, commit)?,
@@ -114,6 +117,18 @@ impl Task {
             limit: config.race.limit(),
             check_limit: config.project.check_limit(),
         })
+    }
+
+    /// Changes this task into a cross-test: the result `code` of one agent, with the files `tests`
+    /// from the result `other` on top. It starts no agent, so it uses no credits.
+    pub fn cross_test(
+        &mut self,
+        code: &Patch,
+        other: &Patch,
+        tests: &[&str],
+    ) -> Result<(), String> {
+        self.no_agent = true;
+        self.worktree.fill(&code.tree, &other.tree, tests)
     }
 
     /// Does the whole work one time.
@@ -127,6 +142,10 @@ impl Task {
         let mut outcome = Outcome::new(self.name.clone());
         let steps = async {
             self.run_setup(events, stop).await?;
+            if self.no_agent {
+                outcome.check = self.run_check(events, stop).await?;
+                return Ok(());
+            }
             self.run_agent(&mut outcome, events, stop).await?;
             outcome.patch = self.worktree.diff()?;
             if self.check_always || !outcome.patch.files.is_empty() {

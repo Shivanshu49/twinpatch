@@ -76,14 +76,8 @@ impl Plain {
         Ok(())
     }
 
-    /// Shows the results of a race and lets the user pick one.
-    /// Returns the name of the agent whose result was applied.
-    pub async fn choose(
-        &mut self,
-        project: &Project,
-        run: &Run,
-        outcomes: &[Outcome],
-    ) -> Result<Option<String>, String> {
+    /// Shows the results of a race. It is an error if there is no result at all.
+    pub fn results(&mut self, outcomes: &[Outcome]) -> Result<(), String> {
         self.line(&format!("\n{}", super::table(outcomes)));
         for outcome in outcomes {
             if let Some(error) = &outcome.error {
@@ -93,6 +87,17 @@ impl Plain {
         if outcomes.iter().all(|outcome| outcome.error.is_some()) {
             return Err("no agent finished its work".into());
         }
+        Ok(())
+    }
+
+    /// Lets the user pick one result.
+    /// Returns the name of the agent whose result was applied.
+    pub async fn choose(
+        &mut self,
+        project: &Project,
+        run: &Run,
+        outcomes: &[Outcome],
+    ) -> Result<Option<String>, String> {
         let numbers = || outcomes.iter().enumerate().map(|(i, o)| (i + 1, &o.name));
         let show: String = numbers()
             .map(|(number, name)| format!("[{number}] show {name} diff   "))
@@ -135,6 +140,16 @@ impl Plain {
                     None => self.line("Type a number, a or q."),
                 },
             }
+        }
+    }
+
+    /// Asks if the cross-tests were useful. `None` means that the user gave no clear answer.
+    pub async fn ask_about_cross_tests(&mut self) -> Option<bool> {
+        let question = "Did the cross-tests change your choice? y/n";
+        match self.ask(question).await?.to_lowercase().as_str() {
+            "y" => Some(true),
+            "n" => Some(false),
+            _ => None,
         }
     }
 

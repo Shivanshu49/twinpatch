@@ -53,6 +53,7 @@ The agent works in a temporary copy. twinpatch shows its changes, but never appl
 ```bash
 twinpatch race "Add pagination to GET /orders"
 twinpatch race --plain "Add pagination to GET /orders"    # text only, no screen
+twinpatch race --no-cross "Add pagination to GET /orders" # without cross-tests
 ```
 
 Example of the result. The numbers are invented:
@@ -72,6 +73,33 @@ After you apply a result, read it with `git diff`. Then commit it yourself.
 
 To put it away instead, use `git add -A` and then `git stash`. Without `git add -A`, git refuses to stash the new files.
 
+## Cross-tests
+
+When both agents are finished, twinpatch runs the new tests of each agent on the code of the other one. A failure shows where the two results behave differently. Example, with invented results:
+
+```text
+Cross-tests              Result           First failing test
+claude tests on claude   pass             -
+claude tests on codex    fail (1)         orders > rejects limit 0
+codex tests on claude    not comparable   codex added no test files
+codex tests on codex     not comparable   codex added no test files
+A failure is a question for you, not a verdict. The tests can be wrong or too strict.
+```
+
+- twinpatch never picks a winner. A test from an AI can be wrong.
+- "claude tests on codex" means: the full result of codex, with the test files that claude added or changed on top. If both have the same file, the file of claude wins.
+- Cross-tests use no credits, but they can run your setup and check up to two more times. Turn them off with `--no-cross`.
+- "Not comparable" always has a reason. For example, an agent added no test files, or the code already fails its own check.
+- "May be a different name, not a different behaviour" is a hint. The output looks like a missing name, a missing import or a compile error. The result is still "fail".
+
+**Limits:**
+
+- twinpatch finds test files by their path: a folder `test`, `tests`, `__tests__` or `testdata`, or a name like `orders.test.ts`, `orders.spec.ts`, `test_orders.py`, `tests.py`, `orders_test.go`, `order_spec.rb` or `OrderTest.java`.
+- **Rust tests inside `src/*.rs` cannot be used.** They are in the same file as the code. You see "tests are inside code files". Rust tests in the folder `tests/` work.
+- The first failing test is a guess from the output of your check. twinpatch knows cargo, pytest, go, jest, vitest, mocha and node. For other programs you see the first line with an error.
+
+If a cross-test failed and you apply a result, twinpatch asks if the cross-tests changed your choice. `twinpatch stats` shows the total.
+
 ## Terminal screen (v0.2)
 
 | Key | Action |
@@ -79,7 +107,8 @@ To put it away instead, use `git add -A` and then `git stash`. Without `git add 
 | `Tab` | Go to the other agent |
 | `y` / `n` | Allow or reject a permission question |
 | `d` | Show the diff |
-| `a` | Apply this result, when no agent is working any more |
+| `t` | Show the cross-tests |
+| `a` | Apply this result, when no agent is working any more. This also stops the cross-tests |
 | `x` | Stop this agent |
 | `q` | Quit and clean up. Press it twice, because it deletes the results |
 
@@ -92,7 +121,7 @@ twinpatch stats --project
 
 With fewer than 10 races, the result is only a hint.
 
-twinpatch saves names and numbers of each race on your computer, in `~/.local/share/twinpatch/history.jsonl`. It saves your prompt and the code only if you want that:
+twinpatch saves names and numbers of each race on your computer, in `~/.local/share/twinpatch/history.jsonl`. Of the cross-tests it saves only the four results (pass, fail or not comparable) and your answer. It saves your prompt and the code only if you want that:
 
 ```toml
 [history]

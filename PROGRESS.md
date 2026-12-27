@@ -10,6 +10,7 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 5. Terminal screen (v0.2) | Done with the fake agent |
 | 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
 | 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
+| 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
 
 ## Decisions
 
@@ -79,7 +80,21 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
   - After a failed setup, the retry worked without the setup.
   - A role or model name in `twinpatch.toml` could contain terminal control codes, and so change what you see before you approve. Such names are an error now.
 
+### Step 7b
+
+- **"A's tests on B" is the full result of B, with A's new or changed test files on top.** The other test files of B stay, because B can have updated an old test for a good reason.
+- **A on A and B on B use the check from the race.** Only the two mixed results need a new run. They run one after the other, because two checks at the same time could use the same port.
+- **The setup runs after the files are there,** so that packages that B added get installed.
+- **git copies the test files,** and it never follows a link. If a file or a link is in the place of a folder, the result is "not comparable".
+- **If B fails its own check, A's tests on B are "not comparable".** Nobody could see which failure is new.
+- **The first failing test, the test files and the hint about a different name are guesses** from the output and the paths. USAGE.md lists what twinpatch knows.
+- **Rust files in `src/` never count as test files,** also `src/orders/tests.rs`. Such a file runs only if the code names it, so a copy could "pass" without running.
+- **In the terminal screen you can apply a result before the cross-tests end.** This stops them, and they are saved as "not comparable".
+- **No answer to "Did the cross-tests change your choice?" is not a "no".** `stats` counts only clear answers.
+
 ## Open problems
+
+- **A copied test can pass without running,** if your check has a fixed list of test files. twinpatch cannot see that.
 
 - **Nobody measured if team mode saves anything.** PLAN.md section 8 says to measure this before you claim it.
 

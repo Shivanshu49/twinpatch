@@ -102,6 +102,16 @@ Tell me your plan and wait for me before you write code.
 
 **Done when** team mode finishes one real goal, and you compared its time and cost with one agent on the same goal.
 
+## Step 7b. Cross-tests in a race
+
+The owner added this step on 27 December 2026.
+
+1. After a race, run the new tests of each agent on the code of the other one, in a temporary worktree.
+2. Show four results and the first failing test of each. Never pick a winner.
+3. Say "not comparable", with the reason, if a comparison is not possible.
+
+**Done when** three real races had cross-tests, and you know if they changed your choice (`twinpatch stats`).
+
 ## Step 8. Release
 
 1. Read the rules of each vendor again. Ask Anthropic about your use (PLAN.md section 9).

@@ -77,6 +77,7 @@ src/
   workspace.rs   git worktrees, diffs, apply, cleanup
   check.rs       runs your check command with a time limit
   race.rs        runs the full race
+  cross.rs       runs the tests of each agent on the code of the other one
   team.rs        runs a planner, workers and a reviewer (from v0.4)
   store.rs       saves history
   process.rs     starts programs so that none stays open after a crash
@@ -85,6 +86,7 @@ examples/
   fake_agent.rs  test agent that speaks ACP (Cargo runs every file in tests/ as a test)
 tests/
   race.rs        full test with two fake agents
+  cross.rs       full test of the cross-tests with fake agents
   team.rs        full test of team mode with fake agents
 ```
 
@@ -100,7 +102,7 @@ tests/
 6. Start both agents with the same prompt.
 7. When an agent stops, collect the diff against the base, including new files.
 8. Run the check command. Save pass or fail, the exit code and the last 200 lines.
-9. Show the comparison.
+9. Show the comparison. Then run the cross-tests and show them too.
 10. Apply the chosen diff with `git apply --3way`. Do not commit.
 11. Remove the worktrees and branches. Keep the history.
 
