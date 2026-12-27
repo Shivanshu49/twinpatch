@@ -123,10 +123,10 @@ struct Numbers {
 /// Below this number of races, a win rate is only a hint.
 const ENOUGH: u32 = 10;
 
-/// Reads the history. With `project`, only the races of that project count.
-fn read(project: Option<&Path>) -> Result<Vec<Race>, String> {
-    let file = file()?;
-    let text = match std::fs::read_to_string(&file) {
+/// Reads the history from `file`. With `project`, only the races of that project count.
+/// Returns the races and an optional warning if some lines could not be read.
+fn read_from(file: &Path, project: Option<&Path>) -> Result<(Vec<Race>, Option<String>), String> {
+    let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("cannot read {}: {error}", file.display())),
@@ -138,15 +138,20 @@ fn read(project: Option<&Path>) -> Result<Vec<Race>, String> {
             Err(_) => broken += 1,
         }
     }
-    if broken > 0 {
-        eprintln!(
-            "warning: {broken} line(s) in {} cannot be read",
-            file.display()
-        );
-    }
+    let warning =
+        (broken > 0).then(|| format!("{broken} line(s) in {} cannot be read", file.display()));
     if let Some(project) = project {
         let project = project.display().to_string();
         races.retain(|race| race.project == project);
+    }
+    Ok((races, warning))
+}
+
+/// Reads the history and prints any warning about broken lines to stderr.
+fn read(project: Option<&Path>) -> Result<Vec<Race>, String> {
+    let (races, warning) = read_from(&file()?, project)?;
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
     }
     Ok(races)
 }
@@ -168,14 +173,12 @@ fn numbers(races: &[Race]) -> BTreeMap<&str, Numbers> {
     agents
 }
 
-/// Says how often each agent won in this project. It only informs the user.
-/// twinpatch never uses these numbers to skip a race or to pick an agent.
-pub fn advice(project: &Path, names: &[&str]) -> Result<String, String> {
-    let races = read(Some(project))?;
+/// Formats the win rate line for one project, without leading spaces.
+fn format_advice(races: &[Race], names: &[&str]) -> String {
     if races.is_empty() {
-        return Ok("  history: no races in this project yet".into());
+        return "history: no races in this project yet".into();
     }
-    let agents = numbers(&races);
+    let agents = numbers(races);
     let mut is_hint = false;
     let line = names.iter().map(|name| {
         let (wins, races) = agents.get(name).map_or((0, 0), |n| (n.wins, n.races));
@@ -191,23 +194,162 @@ pub fn advice(project: &Path, names: &[&str]) -> Result<String, String> {
     } else {
         ""
     };
-    Ok(format!("  history of this project: {line}{hint}"))
+    format!("history of this project: {line}{hint}")
 }
 
-/// Prints the statistics. With `project`, only the races of that project count.
-pub fn stats(project: Option<&Path>) -> Result<(), String> {
-    let races = read(project)?;
+/// Short numbers for the home screen of one project.
+#[derive(Debug, Default, PartialEq)]
+pub struct ProjectSummary {
+    /// For example "claude won   1m 40s   yesterday". `None` if there is no race yet.
+    pub last_race: Option<String>,
+    /// For example "claude 6     codex 3     9 races here, only a hint". `None` if no race yet.
+    pub score: Option<String>,
+    /// Same text as before a race in plain text, without leading spaces.
+    pub advice: String,
+    /// Saved prompts of this project, oldest first. Empty unless `save_prompt` is on.
+    pub prompts: Vec<String>,
+    /// Set if some lines in the history file could not be read.
+    pub warning: Option<String>,
+}
+
+/// Returns the last race, score, advice and optional saved prompts for one project.
+pub fn project_summary(
+    project: &Path,
+    names: &[&str],
+    load_prompts: bool,
+) -> Result<ProjectSummary, String> {
+    let file = file()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    summary_from(&file, project, names, load_prompts, now)
+}
+
+fn summary_from(
+    file: &Path,
+    project: &Path,
+    names: &[&str],
+    load_prompts: bool,
+    now: u64,
+) -> Result<ProjectSummary, String> {
+    let (races, warning) = read_from(file, Some(project))?;
+    let advice = format_advice(&races, names);
+    let Some(last) = races.last() else {
+        return Ok(ProjectSummary {
+            advice,
+            warning,
+            ..ProjectSummary::default()
+        });
+    };
+
+    let who = match &last.winner {
+        Some(winner) => format!("{} won", agent::one_line(winner)),
+        None => "no winner".into(),
+    };
+    let secs = last
+        .agents
+        .iter()
+        .map(|entry| entry.seconds)
+        .max()
+        .unwrap_or(0);
+    let mut parts = vec![who];
+    if let Some(prompt) = &last.prompt {
+        let short = shorten(prompt, 24);
+        if !short.is_empty() {
+            parts.push(short);
+        }
+    }
+    parts.push(duration(Duration::from_secs(secs)));
+    parts.push(relative_time(last.time, now));
+    let last_race = Some(parts.join("   "));
+
+    let agents = numbers(&races);
+    let mut is_hint = false;
+    let counts: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let (wins, count) = agents.get(name).map_or((0, 0), |n| (n.wins, n.races));
+            is_hint |= count < ENOUGH;
+            format!("{} {wins}", agent::one_line(name))
+        })
+        .collect();
+    let total = races.len();
+    let word = if total == 1 { "race" } else { "races" };
+    let hint = if is_hint { ", only a hint" } else { "" };
+    let score = Some(format!(
+        "{}     {total} {word} here{hint}",
+        counts.join("     ")
+    ));
+
+    let mut prompts = Vec::new();
+    if load_prompts {
+        for race in &races {
+            if let Some(prompt) = &race.prompt {
+                let clean = agent::one_line(prompt).trim().to_string();
+                if !clean.is_empty() && prompts.last() != Some(&clean) {
+                    prompts.push(clean);
+                }
+            }
+        }
+    }
+
+    Ok(ProjectSummary {
+        last_race,
+        score,
+        advice,
+        prompts,
+        warning,
+    })
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    let clean = agent::one_line(text);
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let cut: String = trimmed.chars().take(max.saturating_sub(3)).collect();
+    format!("{}...", cut.trim_end())
+}
+
+fn relative_time(time: u64, now: u64) -> String {
+    let ago = now.saturating_sub(time);
+    match ago {
+        0..120 => "just now".into(),
+        120..3_600 => format!("{}m ago", ago / 60),
+        3_600..86_400 => format!("{}h ago", ago / 3_600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{}d ago", ago / 86_400),
+    }
+}
+
+/// Says how often each agent won in this project. It only informs the user.
+/// twinpatch never uses these numbers to skip a race or to pick an agent.
+pub fn advice(project: &Path, names: &[&str]) -> Result<String, String> {
+    let races = read(Some(project))?;
+    Ok(format!("  {}", format_advice(&races, names)))
+}
+
+/// Returns the statistics as text, and an optional warning about broken lines.
+/// With `project`, only the races of that project count.
+pub fn stats(project: Option<&Path>) -> Result<(String, Option<String>), String> {
+    stats_from(&file()?, project)
+}
+
+fn stats_from(file: &Path, project: Option<&Path>) -> Result<(String, Option<String>), String> {
+    let (races, warning) = read_from(file, project)?;
     if races.is_empty() {
-        println!("There are no races in the history yet.");
-        return Ok(());
+        return Ok(("There are no races in the history yet.\n".into(), warning));
     }
     let agents = numbers(&races);
-    let row = |cells: [&str; 7]| {
+    let mut text = format!("Races: {}\n\n", races.len());
+    let mut row = |cells: [&str; 7]| {
         let [name, rest @ ..] = cells;
         let rest: String = rest.iter().map(|cell| format!("{cell:<14}")).collect();
-        println!("{}", format!("{name:<16}{rest}").trim_end());
+        text += format!("{name:<16}{rest}").trim_end();
+        text.push('\n');
     };
-    println!("Races: {}\n", races.len());
     row([
         "",
         "Races",
@@ -237,12 +379,12 @@ pub fn stats(project: Option<&Path>) -> Result<(), String> {
     if !answers.is_empty() {
         let changed = answers.iter().filter(|changed| **changed).count();
         let total = answers.len();
-        println!("\nCross-tests changed your choice: {changed} of {total} answers");
+        text += &format!("\nCross-tests changed your choice: {changed} of {total} answers\n");
     }
     if races.len() < ENOUGH as usize {
-        println!("\nWith fewer than 10 races, this is only a hint.");
+        text += "\nWith fewer than 10 races, this is only a hint.\n";
     }
-    Ok(())
+    Ok((text, warning))
 }
 
 /// Adds up the costs. If not everyone reported a cost, the text says so.
@@ -285,5 +427,126 @@ mod tests {
             "2.00 EUR + $1.00"
         );
         assert_eq!(total_cost(&[cost(0.0012, "USD")], 1), "$0.0012");
+    }
+
+    #[test]
+    fn project_summary_reads_temporary_history() {
+        let path =
+            std::env::temp_dir().join(format!("twinpatch-store-test-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let project = Path::new("/tmp/my-shop");
+        let now = 1_000_000;
+
+        // Missing file means no races yet, not an error.
+        let empty = summary_from(&path, project, &["claude", "codex"], false, now).unwrap();
+        assert_eq!(empty.last_race, None);
+        assert_eq!(empty.score, None);
+        assert!(empty.advice.contains("no races"), "{}", empty.advice);
+        assert!(empty.prompts.is_empty());
+
+        let entry = |name: &str, seconds: u64| Entry {
+            name: name.into(),
+            finished: true,
+            check: Some(true),
+            seconds,
+            files: 1,
+            added: 10,
+            removed: 2,
+            cost: None,
+            code: None,
+        };
+        let race = |time, run: &str, proj: &str, winner: &str, prompt: &str, agents| {
+            agent::to_json(&Race {
+                time,
+                run: run.into(),
+                project: proj.into(),
+                winner: Some(winner.into()),
+                agents,
+                prompt: Some(prompt.into()),
+                cross: Vec::new(),
+                cross_changed_choice: None,
+            })
+            .unwrap()
+        };
+        let lines = [
+            race(
+                now - 90_000,
+                "r-1",
+                "/tmp/my-shop",
+                "claude",
+                "first task",
+                vec![entry("claude", 80), entry("codex", 100)],
+            ),
+            // Another project must be ignored.
+            race(
+                now - 10,
+                "r-other",
+                "/tmp/other",
+                "codex",
+                "other task",
+                vec![entry("codex", 30)],
+            ),
+            race(
+                now - 40,
+                "r-2",
+                "/tmp/my-shop",
+                "codex",
+                "add pagination\nnow",
+                vec![entry("claude", 70), entry("codex", 100)],
+            ),
+            "not json{".into(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        // With load_prompts = false, prompts stay empty, and a broken line gives a warning.
+        let summary = summary_from(&path, project, &["claude", "codex"], false, now).unwrap();
+        assert_eq!(
+            summary.last_race.as_deref(),
+            Some("codex won   add pagination now   1m 40s   just now")
+        );
+        assert_eq!(
+            summary.score.as_deref(),
+            Some("claude 1     codex 1     2 races here, only a hint")
+        );
+        assert!(summary.advice.contains("claude won 1 of 2"));
+        assert!(summary.prompts.is_empty());
+        assert!(
+            summary
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("1 line"))
+        );
+
+        // With load_prompts = true, prompts of this project are returned in order.
+        let with_prompts = summary_from(&path, project, &["claude", "codex"], true, now).unwrap();
+        assert_eq!(with_prompts.prompts, ["first task", "add pagination now"]);
+
+        // stats_from returns the table text and the warning without printing.
+        let (all_text, all_warning) = stats_from(&path, None).unwrap();
+        assert!(all_text.contains("Races: 3"), "{all_text}");
+        assert!(all_text.contains("only a hint"), "{all_text}");
+        assert!(all_warning.as_deref().is_some_and(|w| w.contains("1 line")));
+
+        let (one_text, _) = stats_from(&path, Some(project)).unwrap();
+        assert!(one_text.contains("Races: 2"), "{one_text}");
+
+        // Relative times and 10+ races (no hint).
+        assert_eq!(relative_time(now - 30, now), "just now");
+        assert_eq!(relative_time(now - 300, now), "5m ago");
+        assert_eq!(relative_time(now - 7_200, now), "2h ago");
+        assert_eq!(relative_time(now - 90_000, now), "yesterday");
+        assert_eq!(relative_time(now - 260_000, now), "3d ago");
+        assert_eq!(shorten("short", 10), "short");
+        assert_eq!(shorten("a very long task title here", 15), "a very long...");
+
+        let ten = format!("{}\n", lines[0]).repeat(10);
+        std::fs::write(&path, ten).unwrap();
+        let ten_summary = summary_from(&path, project, &["claude", "codex"], false, now).unwrap();
+        assert_eq!(
+            ten_summary.score.as_deref(),
+            Some("claude 10     codex 0     10 races here")
+        );
+
+        std::fs::remove_file(&path).unwrap();
     }
 }

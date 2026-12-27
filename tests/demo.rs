@@ -114,3 +114,41 @@ fn the_race_of_the_demo_never_starts_another_agent() {
     let run = project.run(&["demo-agent", "claude"], "");
     assert!(!run.ok && run.err.contains("has no agent"), "{run:?}");
 }
+
+#[test]
+fn the_demo_cross_test_fails_even_with_bsd_head() {
+    let project = project();
+    // On macOS, BSD `head -n 0` fails with an error instead of printing 0 lines.
+    project.program(
+        "head",
+        r#"prev=""
+for word do
+  if [ "$prev" = -n ] && [ "$word" -le 0 ] 2>/dev/null; then
+    echo "head: illegal line count -- $word" >&2
+    exit 1
+  fi
+  case "$word" in
+    -n0|-n-*) echo "head: illegal line count -- ${word#-n}" >&2; exit 1 ;;
+  esac
+  prev=$word
+done
+PATH="$REAL" exec head "$@""#,
+    );
+    let run = project.run(&["demo"], "y\ny\nq\n");
+    assert!(run.ok, "{run:?}");
+    has(
+        &run,
+        &[
+            "Tests     pass                pass",
+            "fake-b fails a test that fake-a wrote: rejects limit 0.\n\
+             Look at both diffs and decide who is right.\n",
+        ],
+    );
+    let mut names: Vec<_> = std::fs::read_dir(&project.base)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["bin", "project"]);
+    assert_clean(&project);
+}

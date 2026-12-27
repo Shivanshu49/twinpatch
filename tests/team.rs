@@ -372,7 +372,12 @@ fn the_user_can_edit_the_list() {
         &[],
     );
     // The first edit makes a mistake, and the second one repairs it.
-    project.editor("grep -q ORIGINAL \"$1\" && sed -i 's/..\\/ORIGINAL/a.txt/; s/=1/=edited/' \"$1\" || sed -i 's/\"a.txt\"/\"..\\/ORIGINAL\"/' \"$1\"");
+    project.editor(
+        "if grep -q ORIGINAL \"$1\"; then \
+         sed 's/..\\/ORIGINAL/a.txt/; s/=1/=edited/' \"$1\" >\"$1.tmp\"; \
+         else sed 's/\"a.txt\"/\"..\\/ORIGINAL\"/' \"$1\" >\"$1.tmp\"; \
+         fi && mv \"$1.tmp\" \"$1\"",
+    );
     let run = go(&project, "y\ne\ne\ny\na\n");
     assert!(run.ok, "{run:?}");
     assert!(run.out.contains("The list has a mistake"), "{run:?}");

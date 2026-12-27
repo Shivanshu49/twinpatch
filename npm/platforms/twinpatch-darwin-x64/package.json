@@ -1,0 +1,20 @@
+{
+  "name": "twinpatch-darwin-x64",
+  "version": "0.5.0",
+  "description": "macOS x64 binary for twinpatch.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Shivanshu49/twinpatch.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/twinpatch"
+  ],
+  "preferUnplugged": true
+}

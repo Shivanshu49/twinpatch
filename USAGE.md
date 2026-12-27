@@ -9,6 +9,24 @@
 3. Install twinpatch from this folder: `cargo install --locked --path .`
 4. Go to a git project that has a commit and no uncommitted changes.
 
+## Interactive session
+
+```bash
+twinpatch
+```
+
+Without a command in a real terminal, twinpatch opens one prompt box and stays open until you quit. Without a real terminal, twinpatch prints the help text.
+
+- Type a task and press `Enter` to see a summary first. `Enter` never starts a race. Only `r` on the summary starts it (after 0.3 seconds).
+- A paste only puts text into the prompt box. It never starts anything.
+- Press `Up` and `Down` to bring back old tasks from this session. Old tasks stay in memory only, unless `[history] save_prompt = true` is set.
+- Type `/` to open the command list: `demo`, `ask`, `stats`, `agents`, `setup`, `help`, and `quit`. The list filters as you type, and `Tab` completes a command.
+- Press `@` (when the box is empty) or run `/agents` to pick two agents for this session. `twinpatch.toml` does not change.
+- Run `/ask` (or `/ask <prompt>`) to ask one agent in a temporary copy. Like a race, it shows a summary and waits for `r`.
+- Run `/setup` to see the computer checks and your `twinpatch.toml` (or write a suggested one when none exists).
+- If a git project has no `twinpatch.toml`, twinpatch opens a first-start screen that shows a suggested file (`w` to write it, `e` for the full file) and offers the demo (`d`).
+- After a race or ask finishes, you return to the prompt box with one line about the result. Press `Ctrl+C` or run `/quit` to leave.
+
 ## Try the demo
 
 ```bash
@@ -36,6 +54,10 @@ check_timeout_minutes = 10
 agents = ["claude", "codex"]
 timeout_minutes = 30
 
+[screen]
+motion = true               # false: no spinner and no finish reveal. The clock still counts.
+twins = true                # false: hide the two ASCII characters. The text stays the same.
+
 [agents.claude]
 command = "npx --yes @agentclientprotocol/claude-agent-acp@0.120.1"
 
@@ -43,7 +65,9 @@ command = "npx --yes @agentclientprotocol/claude-agent-acp@0.120.1"
 command = "npx --yes @agentclientprotocol/codex-acp@2.18.0"
 ```
 
-Never put an API key or token in this file. Commit the file before you start a race.
+Never put an API key or token in this file. A race ignores a new, untracked `twinpatch.toml` in the project root, and nothing else. A tracked file with uncommitted changes still blocks a race. If an agent also creates a `twinpatch.toml`, twinpatch does not replace your file and shows a clear message.
+
+If the environment variable `NO_COLOR` is set to a non-empty value, twinpatch uses no colors on any screen.
 
 twinpatch runs the commands in this file. In a project from someone else, read the file first.
 
@@ -162,22 +186,26 @@ A failure is a question for you, not a verdict. The tests can be wrong or too st
 
 If a cross-test failed and you apply a result, twinpatch asks if the cross-tests changed your choice. `twinpatch stats` shows the total.
 
-## Terminal screen (v0.2)
+## Terminal screen (v0.2 and interactive session)
 
-The last line of the screen shows only the keys that are useful now. `?` shows all of them. A `>` marks the active agent.
+Above the two agent panels, each agent has a one-line lane with its ASCII twin, name, state, current action, clock, and count of changed files. Each agent keeps its own color and bracket shape (`[o_o]` or `(o_o)`) on every screen, and every state also appears in text. The active panel has a `>` sign and a heavy border.
+
+When both agents finish, a finish view opens below the lanes. Own checks and cross-tests appear one by one in less than 2 seconds, followed by what is different. Any key skips the reveal and does nothing else.
+
+The last line of the screen shows at most five keys. `?` shows all of them.
 
 | Key | Action |
 |---|---|
 | `Tab` | Go to the other agent |
 | `y` / `n` | Allow or reject a permission question |
-| `c` | Compare: show only what is different. It opens by itself when both agents are finished |
+| `c` | Compare: show only what is different |
 | `d` | Show the diff |
 | `t` | Show the cross-tests |
 | `a` | Apply this result, when no agent is working any more. This also stops the cross-tests |
 | `x` | Stop this agent |
 | `?` | Show all keys |
-| `Esc` | Close a page |
-| `q` | Quit and clean up. Press it twice, because it deletes the results |
+| `Esc` | Close a page, or switch between the finish view and the logs |
+| `q` | Quit and clean up. Press it twice in a race, because it deletes results that you did not apply |
 
 ## Review mode (v0.5)
 

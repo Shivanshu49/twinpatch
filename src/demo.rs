@@ -121,7 +121,7 @@ const FAKE_B: &[Step] = &[
     Write(
         "orders.sh",
         r#"# Prints the orders, one in each line. Usage: sh orders.sh [limit]
-seq 1 5 | head -n "${1:-5}"
+seq 1 5 | awk -v limit="${1:-5}" 'NR <= limit + 0'
 "#,
     ),
     Say("I write a test for limit 2.\n"),

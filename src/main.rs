@@ -19,7 +19,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
@@ -27,8 +27,10 @@ use agent::Stop;
 use config::Config;
 use cross::Cross;
 use race::{Outcome, Racer, Task};
+use ui::home::{AgentChoice, Context as HomeContext, Home, HomeAction, RaceInfo};
 use ui::plain::Plain;
 use ui::screen::Window;
+use ui::style::Theme;
 use workspace::{Project, Run};
 
 /// Give one coding task to two AI agents, compare the results, keep the better one.
@@ -36,7 +38,7 @@ use workspace::{Project, Run};
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -101,34 +103,39 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Guard {
+        None => start_session().await,
+        Some(Command::Guard {
             parent,
             folder,
             port,
             command,
             run: _, // Only visible in the process list, so that a run can be found there.
-        } => return process::guard(parent, &folder, port, &command).await,
-        Command::Demo {
+        }) => return process::guard(parent, &folder, port, &command).await,
+        Some(Command::Demo {
             plain,
             inside: false,
-        } => match start_demo(plain).await {
+        }) => match start_demo(plain).await {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
-        Command::Demo { plain, .. } => race(demo::TASK, plain, true, true).await,
-        Command::DemoAgent { name } => demo::agent(&name).await,
-        Command::Init => init(),
-        Command::Doctor => doctor(),
-        Command::Race {
+        Some(Command::Demo { plain, .. }) => race(demo::TASK, plain, true, true, None, None)
+            .await
+            .map(drop),
+        Some(Command::DemoAgent { name }) => demo::agent(&name).await,
+        Some(Command::Init) => init(),
+        Some(Command::Doctor) => doctor(),
+        Some(Command::Race {
             task,
             plain,
             no_cross,
-        } => race(&task, plain, !no_cross, false).await,
-        Command::Review { task } => review(&task).await,
-        Command::Team { goal } => team(&goal).await,
-        Command::Stats { project } => stats(project),
-        Command::Clean => clean().await,
-        Command::Ask { agent, prompt } => ask(&agent, &prompt).await,
+        }) => race(&task, plain, !no_cross, false, None, None)
+            .await
+            .map(drop),
+        Some(Command::Review { task }) => review(&task).await,
+        Some(Command::Team { goal }) => team(&goal).await,
+        Some(Command::Stats { project }) => stats(project),
+        Some(Command::Clean) => clean().await,
+        Some(Command::Ask { agent, prompt }) => ask(&agent, &prompt).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -137,6 +144,432 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Without a command, open the interactive session in a terminal, or print help in a script.
+async fn start_session() -> Result<(), String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Cli::command()
+            .print_help()
+            .map_err(|error| format!("cannot print help: {error}"));
+    }
+    session().await
+}
+
+/// Interactive session: one prompt box that returns here after each race, ask or demo.
+async fn session() -> Result<(), String> {
+    let stop = stop_on_signal()?;
+    let mut session_agents: Option<[String; 2]> = None;
+    let (context, prompts, warning) = build_context(session_agents.as_ref());
+    let mut home = Home::new(context, prompts);
+    if let Some(warning) = warning {
+        home.set_result(format!("warning: {warning}"));
+    }
+    let mut window = Window::open()?;
+    loop {
+        match window.home(&mut home, &stop).await? {
+            HomeAction::Quit => return Ok(()),
+            HomeAction::Nothing => {}
+            HomeAction::SetAgents(pair) => {
+                let message = format!(
+                    "Agents for this session: {} and {}. {} did not change.",
+                    pair[0],
+                    pair[1],
+                    config::FILE
+                );
+                session_agents = Some(pair);
+                let (context, _, _) = build_context(session_agents.as_ref());
+                home.update_context(context);
+                home.set_result(message);
+            }
+            HomeAction::WriteConfig => {
+                let result = current_folder()
+                    .and_then(|folder| Project::find(&folder))
+                    .and_then(|project| config::create(&project.root));
+                let (context, _, _) = build_context(session_agents.as_ref());
+                home.update_context(context);
+                match result {
+                    Ok(()) => {
+                        home.leave_first_start();
+                        home.set_result(format!(
+                            "Wrote {}. Type a task to start a race.",
+                            config::FILE
+                        ));
+                    }
+                    Err(error) => home.set_result(error),
+                }
+            }
+            HomeAction::Demo => {
+                // Give the terminal back so the demo child process can own it cleanly.
+                drop(window);
+                let demo_result = run_demo_child(&stop).await;
+                if *stop.borrow() {
+                    return Ok(());
+                }
+                window = Window::open()?;
+                let (context, _, _) = build_context(session_agents.as_ref());
+                home.update_context(context);
+                match demo_result {
+                    Ok(true) => home.set_result(
+                        "The demo finished. Your project and your statistics did not change.",
+                    ),
+                    Ok(false) => home.set_result("The demo ended with an error."),
+                    Err(error) => home.set_result(format!("Demo failed: {error}")),
+                }
+            }
+            HomeAction::Ask { agent, prompt } => {
+                match ask_in_window(&mut window, &agent, &prompt, &stop).await {
+                    Ok(SessionRace { line, quit, .. }) => {
+                        if quit || *stop.borrow() {
+                            return Ok(());
+                        }
+                        let (context, _, _) = build_context(session_agents.as_ref());
+                        home.update_context(context);
+                        home.set_result(line);
+                    }
+                    Err(error) => {
+                        if *stop.borrow() {
+                            return Ok(());
+                        }
+                        let (context, _, _) = build_context(session_agents.as_ref());
+                        home.update_context(context);
+                        home.set_result(format!("Ask failed: {error}"));
+                    }
+                }
+            }
+            HomeAction::Race(prompt) => {
+                match race(
+                    &prompt,
+                    false,
+                    true,
+                    false,
+                    Some((&mut window, stop.clone())),
+                    session_agents.as_ref(),
+                )
+                .await
+                {
+                    Ok(result) => {
+                        if result.quit || *stop.borrow() {
+                            return Ok(());
+                        }
+                        let (context, _, _) = build_context(session_agents.as_ref());
+                        home.update_context(context);
+                        if let Some((index, name)) = result.applied {
+                            home.set_chosen_result(index, &name, result.note.as_deref());
+                        } else {
+                            home.set_result(result.line);
+                        }
+                    }
+                    Err(error) => {
+                        if *stop.borrow() {
+                            return Ok(());
+                        }
+                        let (context, _, _) = build_context(session_agents.as_ref());
+                        home.update_context(context);
+                        home.set_result(format!("Race failed: {error}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs `/ask` inside the open terminal window. Nothing changes in the user's project.
+async fn ask_in_window(
+    window: &mut Window,
+    name: &str,
+    prompt: &str,
+    stop: &Stop,
+) -> Result<SessionRace, String> {
+    let (project, config) = open_project()?;
+    config.agent(name)?;
+    project.check_clean()?;
+    let theme = Theme::from_screen(&config.screen);
+    let mut run = Run::create(&project)?;
+    let task = Task::prepare(&run, &config, name, name, &run.base, prompt.into())?;
+    let (sender, events) = mpsc::channel(100);
+    let mut racers = vec![Racer::start(task, sender, stop.clone())];
+    let mut outcomes = Vec::new();
+    let title = agent::one_line(&format!("ask {name}  {prompt}"));
+    let end = window
+        .ask(
+            &title,
+            theme,
+            &mut racers,
+            events,
+            stop.clone(),
+            &mut outcomes,
+        )
+        .await;
+    for racer in &racers {
+        racer.stop();
+    }
+    if !racers.is_empty() {
+        let _ = window.status(&title, &format!("\n  Stopping {name}...\n"));
+    }
+    for racer in racers {
+        racer.stop();
+        outcomes.push(racer.finish().await);
+    }
+    run.remove()?;
+    let end = end?;
+    let line = match outcomes.first().and_then(|outcome| outcome.error.as_ref()) {
+        Some(error) => format!("{name} failed: {}", agent::one_line(error)),
+        None => format!("Ask finished ({name}). Your project did not change."),
+    };
+    Ok(SessionRace {
+        line,
+        quit: end.at_once,
+        ..SessionRace::default()
+    })
+}
+
+/// Starts `twinpatch demo` as a child process with an argument list, never a shell.
+async fn run_demo_child(stop: &Stop) -> Result<bool, String> {
+    let program = process::this_program()?;
+    let mut child = tokio::process::Command::new(program)
+        .arg("demo")
+        .spawn()
+        .map_err(|error| format!("cannot start the demo: {error}"))?;
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = agent::stopped(stop.clone()) => {
+            if let Some(id) = child.id() {
+                process::kill("TERM", &[id.to_string()]).await;
+            }
+            child.wait().await
+        }
+    };
+    let status = status.map_err(|error| format!("the demo failed: {error}"))?;
+    Ok(status.success())
+}
+
+/// Reads project, branch, settings, computer checks and history for the home screen.
+fn build_context(
+    session_agents: Option<&[String; 2]>,
+) -> (HomeContext, Vec<String>, Option<String>) {
+    let (mut stats_all, mut warning) = match store::stats(None) {
+        Ok((text, warn)) => (text, warn),
+        Err(error) => (format!("Cannot read history: {error}\n"), None),
+    };
+    if let Some(warn) = &warning {
+        stats_all = format!("warning: {warn}\n\n{stats_all}");
+    }
+    let Ok(project) = current_folder().and_then(|folder| Project::find(&folder)) else {
+        let defaults = Config::default();
+        let (doctor_text, _) = doctor_lines(None, &defaults);
+        let context = HomeContext {
+            theme: Theme::from_screen(&defaults.screen),
+            header_right: "not a git project".into(),
+            notice: Some(
+                "Not a git project. Open twinpatch in a git project for a race, or try /demo."
+                    .into(),
+            ),
+            blocked: Some(
+                "This folder is not a git project. Open twinpatch in a git project to start a race."
+                    .into(),
+            ),
+            stats_all,
+            setup_report: doctor_text.join("\n"),
+            ..HomeContext::default()
+        };
+        return (context, Vec::new(), warning);
+    };
+
+    let name = project.name();
+    let branch = project.branch();
+    let (clean_text, dirty_block) = match project.changed_files() {
+        Ok(0) => ("clean".into(), None),
+        Ok(1) => (
+            "1 changed file".into(),
+            Some("Commit or stash your changes first.".into()),
+        ),
+        Ok(count) => (
+            format!("{count} changed files"),
+            Some("Commit or stash your changes first.".into()),
+        ),
+        Err(error) => ("git error".into(), Some(error)),
+    };
+    let header_right = format!("{name}   {branch}   {clean_text}");
+    let stats_project = match store::stats(Some(&project.root)) {
+        Ok((text, Some(warn))) => Some(format!("warning: {warn}\n\n{text}")),
+        Ok((text, None)) => Some(text),
+        Err(error) => Some(format!("Cannot read history: {error}\n")),
+    };
+
+    let has_config = project.root.join(config::FILE).exists();
+    let suggested_config = (!has_config).then(|| config::suggested(&project.root));
+    let suggested_preview = suggested_config
+        .as_deref()
+        .map(short_config_preview)
+        .unwrap_or_default();
+    let mut notice = (!has_config)
+        .then(|| format!("No {}. Run /setup to make one, or try /demo.", config::FILE));
+    let mut theme = Theme::from_screen(&config::Screen::default());
+    let mut active_agents = None;
+    let mut all_agents = Vec::new();
+    let mut last_race = None;
+    let mut score = None;
+    let mut advice = String::new();
+    let mut race = None;
+    let mut blocked = dirty_block;
+    let mut prompts = Vec::new();
+    let setup_report;
+    let mut computer_lines = Vec::new();
+
+    match Config::load(&project.root) {
+        Err(error) => {
+            notice = Some(format!("Settings error: {}", agent::one_line(&error)));
+            blocked = Some(format!("Fix {}: {}", config::FILE, agent::one_line(&error)));
+            setup_report = format!("Settings error in {}:\n  {error}\n", config::FILE);
+        }
+        Ok(mut config) => {
+            if let Some(pair) = session_agents
+                && config.agent(&pair[0]).is_ok()
+                && config.agent(&pair[1]).is_ok()
+            {
+                config.race.agents = pair.to_vec();
+            }
+            theme = Theme::from_screen(&config.screen);
+            all_agents = config
+                .agents
+                .iter()
+                .map(|(name, agent)| AgentChoice {
+                    name: name.clone(),
+                    command: agent::one_line(&agent.command),
+                })
+                .collect();
+            let (lines, _) = doctor_lines(Some(&project), &config);
+            computer_lines = short_computer_lines(&lines);
+            setup_report = build_setup_report(&project, &lines, suggested_config.as_deref());
+
+            match config.racers() {
+                Err(error) => {
+                    blocked = Some(error);
+                }
+                Ok(names @ [first, second]) => {
+                    active_agents = Some([first.into(), second.into()]);
+                    if let (Ok(first_agent), Ok(second_agent)) =
+                        (config.agent(first), config.agent(second))
+                    {
+                        race = Some(RaceInfo {
+                            agents: [
+                                (first.into(), agent::one_line(&first_agent.command)),
+                                (second.into(), agent::one_line(&second_agent.command)),
+                            ],
+                            copy: config.project.copy.clone(),
+                            setup: config.project.setup.as_deref().map(agent::one_line),
+                            check: config.project.check.as_deref().map(agent::one_line),
+                        });
+                    }
+                    match store::project_summary(&project.root, &names, config.history.save_prompt)
+                    {
+                        Ok(summary) => {
+                            last_race = summary.last_race;
+                            score = summary.score;
+                            advice = summary.advice;
+                            prompts = summary.prompts;
+                            if warning.is_none() {
+                                warning = summary.warning;
+                            }
+                        }
+                        Err(error) => {
+                            if warning.is_none() {
+                                warning = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let context = HomeContext {
+        theme,
+        header_right,
+        notice,
+        active_agents,
+        all_agents,
+        last_race,
+        score,
+        advice,
+        race,
+        blocked,
+        stats_project,
+        stats_all,
+        setup_report,
+        computer_lines,
+        suggested_config,
+        suggested_preview,
+        needs_first_start: !has_config,
+    };
+    (context, prompts, warning)
+}
+
+fn short_config_preview(full: &str) -> Vec<String> {
+    full.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty()
+                && !t.starts_with("# Settings")
+                && !t.starts_with("check_timeout")
+                && !t.starts_with("timeout_minutes")
+                && !t.starts_with("[agents.")
+                && !t.starts_with("command =")
+        })
+        .take(6)
+        .map(String::from)
+        .collect()
+}
+
+fn short_computer_lines(doctor: &[String]) -> Vec<String> {
+    doctor
+        .iter()
+        .filter(|line| {
+            !line.starts_with("ok       project ")
+                && !line.starts_with("info     setup:")
+                && !line.starts_with("info     check:")
+                && !line.starts_with("         ")
+        })
+        .take(5)
+        .map(|line| {
+            if let Some((prefix, cmd)) = line.split_once(": ")
+                && prefix.starts_with("ok       agent ")
+            {
+                let program = cmd.split_whitespace().next().unwrap_or(cmd);
+                format!("{prefix}: {program} found")
+            } else if line.starts_with("info     twinpatch cannot see if you are signed in.") {
+                "info     twinpatch cannot see if you are signed in.".into()
+            } else {
+                line.clone()
+            }
+        })
+        .collect()
+}
+
+fn build_setup_report(project: &Project, doctor: &[String], suggested: Option<&str>) -> String {
+    let mut text = doctor.join("\n");
+    text.push_str("\n\n");
+    match suggested {
+        Some(file) => {
+            text += &format!(
+                "No {} yet. Suggested file (press w to write it):\n\n{file}",
+                config::FILE
+            );
+        }
+        None => {
+            let path = project.root.join(config::FILE);
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    text += &format!("Current {}:\n\n{}", config::FILE, agent::clean(&content));
+                }
+                Err(error) => {
+                    text += &format!("Cannot read {}: {error}\n", path.display());
+                }
+            }
+        }
+    }
+    text
 }
 
 /// One agent works in its own worktree. The user sees the answer, the diff and the check.
@@ -174,13 +607,27 @@ fn init() -> Result<(), String> {
 /// Looks for the programs that twinpatch needs. It does not start an agent.
 fn doctor() -> Result<(), String> {
     let (project, config) = open_project()?;
-    println!("ok       project {}", project.root.display());
+    let (lines, problems) = doctor_lines(Some(&project), &config);
+    for line in lines {
+        println!("{line}");
+    }
+    match problems {
+        0 => Ok(()),
+        _ => Err(format!("{problems} problem(s) found")),
+    }
+}
+
+fn doctor_lines(project: Option<&Project>, config: &Config) -> (Vec<String>, usize) {
+    let mut lines = Vec::new();
+    if let Some(project) = project {
+        lines.push(format!("ok       project {}", project.root.display()));
+    }
     let mut problems = 0;
     let mut report = |name: &str, result: Result<String, String>| match result {
-        Ok(text) => println!("ok       {name}: {text}"),
+        Ok(text) => lines.push(format!("ok       {name}: {text}")),
         Err(text) => {
             problems += 1;
-            println!("problem  {name}: {text}");
+            lines.push(format!("problem  {name}: {text}"));
         }
     };
     report("git", version("git"));
@@ -206,17 +653,16 @@ fn doctor() -> Result<(), String> {
         ("setup", &config.project.setup),
         ("check", &config.project.check),
     ] {
-        println!(
+        lines.push(format!(
             "info     {name}: {}",
             command.as_deref().unwrap_or("not set")
-        );
+        ));
     }
-    println!("info     twinpatch cannot see if you are signed in. Use the official commands:");
-    println!("         {}", agent::SIGN_IN_HELP);
-    match problems {
-        0 => Ok(()),
-        _ => Err(format!("{problems} problem(s) found")),
-    }
+    lines.push(
+        "info     twinpatch cannot see if you are signed in. Use the official commands:".into(),
+    );
+    lines.push(format!("         {}", agent::SIGN_IN_HELP));
+    (lines, problems)
 }
 
 fn version(program: &str) -> Result<String, String> {
@@ -240,46 +686,74 @@ async fn start_demo(plain: bool) -> Result<ExitCode, String> {
     demo::run(plain, stop_on_signal()?).await
 }
 
-async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Result<(), String> {
+#[derive(Default)]
+struct SessionRace {
+    line: String,
+    applied: Option<(usize, String)>,
+    note: Option<String>,
+    quit: bool,
+}
+
+async fn race(
+    prompt: &str,
+    plain: bool,
+    cross_tests: bool,
+    demo: bool,
+    session: Option<(&mut Window, Stop)>,
+    override_agents: Option<&[String; 2]>,
+) -> Result<SessionRace, String> {
     let (project, mut config) = open_project()?;
     if demo {
         config = demo::settings()?;
+    } else if let Some(pair) = override_agents {
+        config.race.agents = pair.to_vec();
     }
+    let theme = Theme::from_screen(&config.screen);
     let names = config.racers()?;
     project.check_clean()?;
 
     let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut screen = Plain::default();
     screen.demo = demo;
-    let stop = stop_on_signal()?;
+    let (stop, session_window) = match session {
+        Some((window, stop)) => (stop, Some(window)),
+        None => (stop_on_signal()?, None),
+    };
     let mut window = None;
-    if demo && is_terminal && !plain {
-        if !window.insert(Window::open()?).start_demo(&stop).await? {
-            return Ok(());
-        }
-    } else if demo {
-        screen.line(demo::INTRO);
-        if !confirm_start(&mut screen, "Start the demo?", &stop).await? {
-            return Ok(());
-        }
-    } else {
-        screen.line("A race uses about double the credits, because two agents do the same work.");
-        if cross_tests {
-            screen.line(
-                "After that, cross-tests can run setup and check up to two more times. \
-                 They use no credits. Turn them off with --no-cross.",
-            );
-        }
-        screen.commands(&config, &names)?;
-        match store::advice(&project.root, &names) {
-            Ok(text) => screen.line(&text),
-            Err(error) => eprintln!("warning: {error}"),
-        }
-        if !confirm_start(&mut screen, "Start the race?", &stop).await? {
-            return Ok(());
-        }
-        if is_terminal && !plain {
-            window = Some(Window::open()?);
+    if session_window.is_none() {
+        if demo && is_terminal && !plain {
+            if !window
+                .insert(Window::open()?)
+                .start_demo(theme, &stop)
+                .await?
+            {
+                return Ok(SessionRace::default());
+            }
+        } else if demo {
+            screen.line(demo::INTRO);
+            if !confirm_start(&mut screen, "Start the demo?", &stop).await? {
+                return Ok(SessionRace::default());
+            }
+        } else {
+            screen
+                .line("A race uses about double the credits, because two agents do the same work.");
+            if cross_tests {
+                screen.line(
+                    "After that, cross-tests can run setup and check up to two more times. \
+                     They use no credits. Turn them off with --no-cross.",
+                );
+            }
+            screen.commands(&config, &names)?;
+            match store::advice(&project.root, &names) {
+                Ok(text) => screen.line(&text),
+                Err(error) => eprintln!("warning: {error}"),
+            }
+            if !confirm_start(&mut screen, "Start the race?", &stop).await? {
+                return Ok(SessionRace::default());
+            }
+            if is_terminal && !plain {
+                window = Some(Window::open()?);
+            }
         }
     }
 
@@ -298,6 +772,83 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Resul
     let mut cross = Cross::new(&run, &config, stop.clone(), cross_tests);
 
     let mut outcomes = Vec::new();
+    if let Some(window) = session_window {
+        let title = agent::one_line(prompt);
+        let end = window
+            .race(
+                &project,
+                &mut cross,
+                &title,
+                theme,
+                &mut racers,
+                events,
+                stop.clone(),
+                &mut outcomes,
+            )
+            .await;
+        for racer in &racers {
+            racer.stop();
+        }
+        if !racers.is_empty() {
+            let names: Vec<&str> = racers.iter().map(|racer| racer.name.as_str()).collect();
+            let _ = window.status(&title, &format!("\n  Stopping {}...\n", names.join(", ")));
+        }
+        for racer in racers {
+            racer.stop();
+            outcomes.extend(cross.take(racer.finish().await));
+        }
+        cross.end();
+        let end = match end {
+            Ok(end) => end,
+            Err(error) => {
+                run.remove()?;
+                return Err(error);
+            }
+        };
+        let mut changed_choice = None;
+        if end.applied.is_some() && cross.found_difference() && !end.at_once {
+            changed_choice = window
+                .ask_about_cross_tests(&title, theme, &stop)
+                .await
+                .unwrap_or(None);
+        }
+        let mut history_warning = None;
+        if outcomes.iter().any(|outcome| outcome.error.is_none())
+            && let Err(error) = store::save(
+                &config.history,
+                &run,
+                prompt,
+                &outcomes,
+                end.applied.as_deref(),
+                cross.results(),
+                changed_choice,
+            )
+        {
+            history_warning = Some(error);
+        }
+        run.remove()?;
+        let note = history_warning.map(|w| format!("history not saved: {}", agent::one_line(&w)));
+        let applied = end.applied.map(|name| {
+            let index = usize::from(names[1] == name);
+            (index, name)
+        });
+        let mut line = match &end.error {
+            Some(error) => format!("Not applied: {}", agent::one_line(error)),
+            None => "No result kept. Your files did not change.".into(),
+        };
+        if applied.is_none()
+            && let Some(extra) = &note
+        {
+            line += &format!(" ({extra})");
+        }
+        return Ok(SessionRace {
+            line,
+            applied,
+            note,
+            quit: end.at_once,
+        });
+    }
+
     let result = if let Some(mut window) = window {
         let title = agent::one_line(&format!("{}{prompt}", if demo { "DEMO  " } else { "" }));
         let end = window
@@ -305,6 +856,7 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Resul
                 &project,
                 &mut cross,
                 &title,
+                theme,
                 &mut racers,
                 events,
                 stop.clone(),
@@ -327,7 +879,7 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Resul
             && !end.at_once
         {
             // An error is not important here, because the same text comes again below.
-            let _ = window.end(&title, text, &stop).await;
+            let _ = window.end(&title, text, theme, &stop).await;
         }
         drop(window);
         for racer in racers {
@@ -375,7 +927,7 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool, demo: bool) -> Resul
         eprintln!("warning: {error}");
     }
     run.remove()?;
-    result.map(drop)
+    result.map(|_| SessionRace::default())
 }
 
 /// Plain text: shows the results, runs the cross-tests and lets the user pick a result.
@@ -473,11 +1025,17 @@ async fn team(goal: &str) -> Result<(), String> {
 }
 
 fn stats(only_this_project: bool) -> Result<(), String> {
-    if !only_this_project {
-        return store::stats(None);
+    let project = if only_this_project {
+        Some(Project::find(&current_folder()?)?)
+    } else {
+        None
+    };
+    let (text, warning) = store::stats(project.as_ref().map(|project| project.root.as_path()))?;
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
     }
-    let project = Project::find(&current_folder()?)?;
-    store::stats(Some(&project.root))
+    print!("{text}");
+    Ok(())
 }
 
 /// Asks before twinpatch uses credits. Ctrl+C works here too.

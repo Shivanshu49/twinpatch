@@ -346,3 +346,47 @@ fn offers_no_apply_if_nobody_changed_a_file() {
     assert!(!run.out.contains("apply one"), "{run:?}");
     assert_clean(&project);
 }
+
+#[test]
+fn untracked_root_config_works_and_is_never_replaced() {
+    let project = Project::new();
+    let config_for = |a: &str, b: &str| {
+        format!(
+            "[race]\nagents = [\"a\", \"b\"]\n\
+             [agents.a]\ncommand = \"\"\"{} '{a}'\"\"\"\n\
+             [agents.b]\ncommand = \"\"\"{} '{b}'\"\"\"\n",
+            common::fake_agent().replace('\\', "\\\\"),
+            common::fake_agent().replace('\\', "\\\\"),
+        )
+    };
+    // Write an UNTRACKED twinpatch.toml in the project root (not committed).
+    let cfg = config_for(
+        "write:hello.txt=from a\\n",
+        "write:twinpatch.toml=hijacked\\n",
+    );
+    project.write("twinpatch.toml", &cfg);
+
+    // First: applying agent `b` (which also created twinpatch.toml) must be refused,
+    // keeping the user's untracked twinpatch.toml untouched.
+    let run = project.run(&["race", "go"], "y\na\n2\nq\n");
+    assert!(run.ok, "{run:?}");
+    assert!(
+        run.out.contains("also created twinpatch.toml") && run.out.contains("was not replaced"),
+        "{run:?}"
+    );
+    assert_eq!(project.read("twinpatch.toml"), cfg);
+
+    // Second: applying agent `a` (which does NOT touch twinpatch.toml) succeeds cleanly
+    // while leaving the user's untracked twinpatch.toml intact.
+    let run = project.run(&["race", "go"], "y\na\n1\n");
+    assert!(run.ok, "{run:?}");
+    assert_eq!(project.read("hello.txt"), "from a\n");
+    assert_eq!(project.read("twinpatch.toml"), cfg);
+
+    // Third: a tracked, modified twinpatch.toml still blocks the race.
+    std::fs::remove_file(project.root.join("hello.txt")).unwrap();
+    project.commit();
+    project.write("twinpatch.toml", &(cfg + "# changed\n"));
+    let run = project.run(&["race", "go"], "y\n");
+    assert!(!run.ok && run.err.contains("uncommitted"), "{run:?}");
+}

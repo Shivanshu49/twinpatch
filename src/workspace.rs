@@ -75,14 +75,65 @@ impl Project {
     }
 
     pub fn check_clean(&self) -> Result<(), String> {
-        let changes = git_line(&self.root, &["status", "--porcelain"])?;
+        let changes = self.blocking_changes()?;
         if changes.is_empty() {
             return Ok(());
         }
         Err(format!(
             "the project has uncommitted changes. Commit or stash them first:\n{}",
-            crate::agent::clean(&changes)
+            crate::agent::clean(&changes.join("\n"))
         ))
+    }
+
+    /// Lines from `git status --porcelain` that block a race.
+    /// Ignores only a new, untracked `twinpatch.toml` in the project root.
+    fn blocking_changes(&self) -> Result<Vec<String>, String> {
+        let changes = git_line(&self.root, &["status", "--porcelain"])?;
+        Ok(changes
+            .lines()
+            .filter(|line| !line.is_empty() && !is_untracked_root_config(line))
+            .map(String::from)
+            .collect())
+    }
+
+    /// True if the project root has a new, untracked `twinpatch.toml`.
+    fn has_untracked_config(&self) -> Result<bool, String> {
+        let changes = git_line(&self.root, &["status", "--porcelain"])?;
+        Ok(changes.lines().any(is_untracked_root_config))
+    }
+
+    /// The folder name of the project, for the top line of the screen.
+    pub fn name(&self) -> String {
+        let name = self
+            .root
+            .file_name()
+            .map(|name| crate::agent::one_line(&name.to_string_lossy()))
+            .unwrap_or_default();
+        if name.is_empty() {
+            "project".into()
+        } else {
+            name
+        }
+    }
+
+    /// The current git branch, or "detached" if HEAD does not point to a branch.
+    pub fn branch(&self) -> String {
+        if let Ok(name) = git_line(&self.root, &["symbolic-ref", "--short", "HEAD"])
+            && !name.is_empty()
+        {
+            return crate::agent::one_line(&name);
+        }
+        if let Ok(commit) = git_line(&self.root, &["rev-parse", "--short", "HEAD"])
+            && !commit.is_empty()
+        {
+            return format!("detached {}", crate::agent::one_line(&commit));
+        }
+        "detached".into()
+    }
+
+    /// How many files have uncommitted changes or are untracked (ignoring a new root twinpatch.toml).
+    pub fn changed_files(&self) -> Result<usize, String> {
+        Ok(self.blocking_changes()?.len())
     }
 
     /// Puts the changes of one agent into the project, without a commit.
@@ -90,6 +141,24 @@ impl Project {
     pub fn apply(&self, run: &Run, name: &str, patch: &Patch) -> Result<(), String> {
         self.check_clean()?;
         let failed = |error| format!("cannot write the changes to a file: {error}");
+        if self.has_untracked_config()?
+            && patch.files.iter().any(|file| file == crate::config::FILE)
+        {
+            let saved = cache_folder()?.join("saved");
+            make_folder(&saved, true).map_err(failed)?;
+            let saved = saved.join(format!("{}-{name}.patch", run.id));
+            std::fs::write(&saved, &patch.bytes).map_err(failed)?;
+            return Err(format!(
+                "{name} also created {}, so your own untracked {} was not replaced. \
+                 Your project was not changed.\n\
+                 Commit or move your {} first, or apply the saved patch by hand:\n  \
+                 git apply --3way {}",
+                crate::config::FILE,
+                crate::config::FILE,
+                crate::config::FILE,
+                saved.display()
+            ));
+        }
         let file = run.folder.join(format!("{name}.patch"));
         std::fs::write(&file, &patch.bytes).map_err(failed)?;
         let file = file.as_os_str();
@@ -119,6 +188,19 @@ impl Project {
         // "-N" keeps new files visible in `git diff`.
         git(&self.root, &["reset", "-q", "-N"]).map(drop)
     }
+}
+
+/// Counts changed and untracked files in a worktree folder, using an argument list.
+/// Returns 0 if git cannot read the folder right now.
+pub fn worktree_changed_files(folder: &Path) -> usize {
+    git_line(folder, &["status", "--porcelain"])
+        .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// True only for a new, untracked `twinpatch.toml` in the project root.
+fn is_untracked_root_config(status_line: &str) -> bool {
+    status_line == format!("?? {}", crate::config::FILE)
 }
 
 /// Deletes a folder that twinpatch made. It also deletes folders inside that are read-only, for
@@ -630,5 +712,76 @@ mod tests {
         ] {
             assert!(!is_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn project_name_branch_and_changes() {
+        let base = std::env::temp_dir().join(format!("twinpatch-ws-{}", std::process::id()));
+        let root = base.join("my-shop");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| git(&root, args).unwrap();
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let project = Project::find(&root).unwrap();
+        assert_eq!(project.name(), "my-shop");
+        assert_eq!(project.branch(), "main");
+        assert_eq!(project.changed_files().unwrap(), 0);
+
+        std::fs::write(root.join("b.txt"), "new\n").unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        assert_eq!(project.changed_files().unwrap(), 2);
+
+        run_git(&["checkout", "-q", "--detach", "HEAD"]);
+        assert!(
+            project.branch().starts_with("detached "),
+            "{}",
+            project.branch()
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn untracked_root_config_is_ignored_but_tracked_or_nested_blocks() {
+        let base = std::env::temp_dir().join(format!("twinpatch-cfg-{}", std::process::id()));
+        let root = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| git(&root, args).unwrap();
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let project = Project::find(&root).unwrap();
+        // New untracked twinpatch.toml in root is ignored.
+        std::fs::write(root.join("twinpatch.toml"), "[project]\n").unwrap();
+        assert!(project.check_clean().is_ok());
+        assert_eq!(project.changed_files().unwrap(), 0);
+
+        // Nested untracked twinpatch.toml still blocks.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/twinpatch.toml"), "[project]\n").unwrap();
+        assert!(project.check_clean().is_err());
+        assert_eq!(project.changed_files().unwrap(), 1);
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+
+        // Staged or tracked modified twinpatch.toml still blocks.
+        run_git(&["add", "twinpatch.toml"]);
+        assert!(project.check_clean().is_err());
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "cfg"]);
+        assert!(project.check_clean().is_ok());
+        std::fs::write(root.join("twinpatch.toml"), "[project]\ncheck = \"true\"\n").unwrap();
+        assert!(project.check_clean().is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

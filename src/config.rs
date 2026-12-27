@@ -20,8 +20,28 @@ pub struct Config {
     pub project: Project,
     pub race: Race,
     pub history: History,
+    pub screen: Screen,
     pub agents: BTreeMap<String, Agent>,
     pub roles: BTreeMap<String, Role>,
+}
+
+/// Visual settings for the terminal screen.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Screen {
+    /// False turns off the spinner and the finish reveal. The clock still counts.
+    pub motion: bool,
+    /// False hides the two ASCII characters ("the twins"). The text stays the same.
+    pub twins: bool,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            motion: true,
+            twins: true,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,8 +225,8 @@ impl Config {
     }
 }
 
-/// Makes a new settings file. It never replaces an existing one.
-pub fn create(folder: &Path) -> Result<(), String> {
+/// The suggested settings file for `folder`. Nothing is written to disk.
+pub fn suggested(folder: &Path) -> String {
     let has = |file: &str| folder.join(file).exists();
     let commands = if has("package.json") {
         "setup = \"npm ci\"            # runs once in each worktree\n\
@@ -217,13 +237,18 @@ pub fn create(folder: &Path) -> Result<(), String> {
         "# setup = \"npm ci\"          # runs once in each worktree\n\
          # check = \"npm test\"        # decides pass or fail"
     };
-    let text = format!(
+    format!(
         "# Settings for twinpatch. Never put an API key or token in this file.\n\
          [project]\n{commands}\ncheck_timeout_minutes = 10\n\n\
          [race]\nagents = [\"claude\", \"codex\"]\ntimeout_minutes = 30\n\n\
          [agents.claude]\ncommand = \"{CLAUDE}\"\n\n\
          [agents.codex]\ncommand = \"{CODEX}\"\n"
-    );
+    )
+}
+
+/// Makes a new settings file. It never replaces an existing one.
+pub fn create(folder: &Path) -> Result<(), String> {
+    let text = suggested(folder);
     let path = folder.join(FILE);
     // `create_new` fails if the file is already there.
     let file = std::fs::File::create_new(&path);
@@ -309,5 +334,18 @@ mod tests {
             assert!(Config::parse(&format!("[race]\ntimeout_minutes = {minutes}")).is_err());
         }
         assert!(Config::parse("[agents.\"-x\"]\ncommand = \"x\"").is_err());
+    }
+
+    #[test]
+    fn screen_settings_default_to_true_and_reject_unknown_fields() {
+        let defaults = Config::parse("").unwrap();
+        assert!(defaults.screen.motion);
+        assert!(defaults.screen.twins);
+
+        let off = Config::parse("[screen]\nmotion = false\ntwins = false\n").unwrap();
+        assert!(!off.screen.motion);
+        assert!(!off.screen.twins);
+
+        assert!(Config::parse("[screen]\ncolor = true\n").is_err());
     }
 }

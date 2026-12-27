@@ -1,7 +1,9 @@
 //! Everything that the user sees.
 
+pub mod home;
 pub mod plain;
 pub mod screen;
+pub mod style;
 
 use std::time::Duration;
 
