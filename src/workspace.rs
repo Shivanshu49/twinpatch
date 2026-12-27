@@ -121,6 +121,28 @@ impl Project {
     }
 }
 
+/// Deletes a folder that twinpatch made. It also deletes folders inside that are read-only, for
+/// example copies of installed packages. It never follows a link.
+pub fn delete_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {}
+        result => return result,
+    }
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            // `file_type` looks at a link itself, so a link to a folder is not a folder here.
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    std::fs::remove_dir_all(folder)
+}
+
 /// Makes a folder that other users of this computer cannot read.
 pub fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -132,7 +154,7 @@ pub fn make_folder(folder: &Path, recursive: bool) -> std::io::Result<()> {
 pub struct Run {
     pub id: String,
     pub folder: PathBuf,
-    project: PathBuf,
+    pub project: PathBuf,
     /// The commit of the project when the run started.
     pub base: String,
     removed: bool,
@@ -184,6 +206,7 @@ impl Run {
         let git_folder = git_line(&folder, &["rev-parse", "--absolute-git-dir"])?;
         let mut worktree = Worktree {
             folder,
+            port: process::free_port()?,
             git_folder,
             start: String::new(),
         };
@@ -209,12 +232,25 @@ impl Run {
 
     /// Everything that changed between the start of the run and `commit`.
     pub fn difference(&self, commit: &str) -> Result<Patch, String> {
-        Patch::read(|arguments| {
+        let patch = Patch::read(|arguments| {
             git(
                 &self.project,
                 &[arguments, &[self.base.as_str(), commit]].concat(),
             )
+        })?;
+        Ok(Patch {
+            tree: commit.into(),
+            ..patch
         })
+    }
+
+    /// The content of a file in a commit or a tree. It is empty if there is no such file.
+    pub fn read(&self, tree: &str, file: &str) -> String {
+        let content = git(
+            &self.project,
+            &["cat-file", "blob", &format!("{tree}:{file}")],
+        );
+        String::from_utf8_lossy(&content.unwrap_or_default()).into_owned()
     }
 
     /// Removes the worktrees, the branches and the folder.
@@ -282,6 +318,8 @@ impl Drop for Run {
 
 pub struct Worktree {
     pub folder: PathBuf,
+    /// A free port for the programs in this worktree.
+    pub port: u16,
     git_folder: String,
     /// The state of all files before the agent starts, as a git "tree".
     start: String,
@@ -291,16 +329,59 @@ impl Worktree {
     /// Remembers the current files, so that the diff shows only what comes later.
     /// Call it again after the setup command, because that can make files too.
     pub fn mark_start(&mut self) -> Result<(), String> {
+        self.start = self.save()?;
+        Ok(())
+    }
+
+    /// Saves all current files in git and returns the ID of their "tree".
+    fn save(&self) -> Result<String, String> {
         self.git(&["add", "-A"])?;
         let tree = self.git(&["write-tree"])?;
-        self.start = String::from_utf8_lossy(&tree).trim().to_string();
-        Ok(())
+        Ok(String::from_utf8_lossy(&tree).trim().to_string())
     }
 
     /// Everything that changed since `mark_start`, including new files.
     pub fn diff(&self) -> Result<Patch, String> {
-        self.git(&["add", "-A"])?;
-        Patch::read(|arguments| self.git(&[arguments, &["--cached", self.start.as_str()]].concat()))
+        let tree = self.save()?;
+        let patch =
+            Patch::read(|arguments| self.git(&[arguments, &[&self.start, &tree]].concat()))?;
+        Ok(Patch { tree, ..patch })
+    }
+
+    /// The files that are different from `commit` now.
+    pub fn changed_files(&self, commit: &str) -> Result<Vec<String>, String> {
+        let tree = self.save()?;
+        let files = ["diff", "--name-only", "--no-renames", "-z", commit, &tree];
+        let files = String::from_utf8_lossy(&self.git(&files)?).into_owned();
+        Ok(files.split_terminator('\0').map(String::from).collect())
+    }
+
+    /// Makes the files here the same as in the tree `code`. Then it copies the files `tests` from
+    /// the tree `other` on top. If both have the same path, the copy wins.
+    ///
+    /// git does the copying, and it never follows a link: it copies a link as a link, and it
+    /// replaces a link that is in the way. A link or a file in the place of a folder is an error,
+    /// because git would replace that too, and then a part of `code` would be missing.
+    pub fn fill(&self, code: &str, other: &str, tests: &[&str]) -> Result<(), String> {
+        self.git(&["read-tree", "--reset", "-u", code])?;
+        for file in tests {
+            let path = Path::new(file);
+            // `symlink_metadata` looks at a link itself, not at its target.
+            let is_folder = |path: &Path| {
+                let data = self.folder.join(path).symlink_metadata();
+                data.ok().map(|data| data.is_dir())
+            };
+            let blocked = path
+                .ancestors()
+                .skip(1)
+                .any(|p| is_folder(p) == Some(false));
+            if blocked || is_folder(path) == Some(true) {
+                return Err(format!("cannot copy {}", crate::agent::one_line(file)));
+            }
+        }
+        // The names are exact. Without the first option, "[id].test.ts" would be a pattern.
+        let checkout = ["--literal-pathspecs", "checkout", "-q", other, "--"];
+        self.git(&[&checkout, tests].concat()).map(drop)
     }
 
     /// The git folder is given directly. The file `.git` in the worktree is not used, because an
@@ -321,11 +402,25 @@ pub struct Patch {
     /// The same for people, without control codes and without the content of binary files.
     pub text: String,
     pub files: Vec<String>,
+    /// The files that are new or changed. Deleted files are only in `files`.
+    pub kept: Vec<String>,
+    /// The ID of the git "tree" or commit with all files after the work.
+    pub tree: String,
     pub added: u64,
     pub removed: u64,
 }
 
 impl Patch {
+    /// The diff for the prompt of a reviewer. A very long diff is cut.
+    pub fn for_prompt(&self) -> String {
+        const LIMIT: usize = 100_000;
+        let mut diff: String = self.text.chars().take(LIMIT).collect();
+        if diff.len() < self.text.len() {
+            diff += "\n(The diff is longer. Read the rest in the files.)";
+        }
+        diff
+    }
+
     /// Runs `git diff` in different forms. `git` adds what to compare and runs the command.
     fn read(git: impl Fn(&[&str]) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         // The settings of the user can change the form of a diff. These options prevent that.
@@ -335,6 +430,8 @@ impl Patch {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--submodule=short",
+            "--ignore-submodules=none",
             "--src-prefix=a/",
             "--dst-prefix=b/",
         ];
@@ -355,6 +452,10 @@ impl Patch {
                 patch.files.push(path.to_string());
             }
         }
+        // "d" leaves out the deleted files.
+        let kept = diff(&["--name-only", "-z", "--diff-filter=d"])?;
+        let kept = String::from_utf8_lossy(&kept).into_owned();
+        patch.kept = kept.split_terminator('\0').map(String::from).collect();
         Ok(patch)
     }
 }
@@ -448,7 +549,7 @@ fn delete_run(folder: &Path) -> Result<(), String> {
         // `file_type` does not follow links, so a link to another folder is not deleted here.
         if entry.file_type().map_err(failed)?.is_dir() {
             let worktree = entry.path();
-            std::fs::remove_dir_all(&worktree).map_err(failed)?;
+            delete_folder(&worktree).map_err(failed)?;
             if has_project && entry.file_name() != TRIAL {
                 // The files are gone already. This removes what git remembers about them.
                 let arguments = ["worktree", "remove", "--force"].map(OsStr::new);

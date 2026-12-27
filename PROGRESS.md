@@ -1,6 +1,6 @@
 # Progress
 
-Branch `build/v0.4`. Everything here was tested only with the fake agent, never with a real one.
+Branch `build/v0.5`. Everything here was tested only with the fake agent, never with a real one. The next step is [REAL-TEST.md](REAL-TEST.md).
 
 | Step | Status |
 |---|---|
@@ -10,6 +10,12 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
 | 5. Terminal screen (v0.2) | Done with the fake agent |
 | 6. History and cost (v0.3) | Done with the fake agent. Which real agents report a cost is not tested |
 | 7. Team mode (v0.4) | Done with the fake agent. One real goal, and the comparison of time and cost with one agent, are open |
+| 7b. Cross-tests in a race | Done with the fake agent. Three real races are open |
+| v0.5, 1: small fixes | Done with the fake agent |
+| v0.5, 2: decision screen | Done with the fake agent |
+| v0.5, 3: fast setup and ports | Done with the fake agent. Copy-on-write tested by hand on Btrfs |
+| v0.5, 4: advice from history | Done with the fake agent |
+| v0.5, 5: review mode | Done with the fake agent. A real review is open |
 
 ## Decisions
 
@@ -79,7 +85,73 @@ Branch `build/v0.4`. Everything here was tested only with the fake agent, never 
   - After a failed setup, the retry worked without the setup.
   - A role or model name in `twinpatch.toml` could contain terminal control codes, and so change what you see before you approve. Such names are an error now.
 
+### Step 7b
+
+- **"A's tests on B" is the full result of B, with A's new or changed test files on top.** The other test files of B stay, because B can have updated an old test for a good reason.
+- **A on A and B on B use the check from the race.** Only the two mixed results need a new run. They run one after the other, because two checks at the same time could use the same port.
+- **The setup runs after the files are there,** so that packages that B added get installed.
+- **git copies the test files,** and it never follows a link. If a file or a link is in the place of a folder, the result is "not comparable".
+- **If B fails its own check, A's tests on B are "not comparable".** Nobody could see which failure is new.
+- **The first failing test, the test files and the hint about a different name are guesses** from the output and the paths. USAGE.md lists what twinpatch knows.
+- **Rust files in `src/` never count as test files,** also `src/orders/tests.rs`. Such a file runs only if the code names it, so a copy could "pass" without running.
+- **In the terminal screen you can apply a result before the cross-tests end.** This stops them, and they are saved as "not comparable".
+- **No answer to "Did the cross-tests change your choice?" is not a "no".** `stats` counts only clear answers.
+
+### v0.5, 1: small fixes
+
+- **"Invalid API key" gives a warning or an error that names the variable.** Some agents send an error. Others write a short text and stop normally. twinpatch cannot be sure about a text, so there it is only a warning.
+- **twinpatch hides text that looks like a key** (`sk-...` with a number) in answers and errors of agents. If an agent sends a key in two parts, twinpatch does not see it.
+- **A cross-test that passed is "pass (not confirmed)" if the output does not name a copied test file.** The history saves the same words.
+
+### v0.5, 2: decision screen
+
+- **The table with time, files, lines and cost stays.** The new part comes after it, directly above the menu. In the terminal screen it is a page that opens by itself when both agents are finished.
+- **The risks come from file names and changed lines,** without an AI and without a new dependency. For `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod` and `requirements*.txt`, twinpatch reads the names of the packages. For other files of this kind, for example `pom.xml`, it only says that the file changed.
+- **A new version of a package is not a new dependency.** The file is then shown as "config".
+- **"Fewer tests" counts lines that start a test,** for example `#[test]`, `def test_` or `it(`. If tests move to another file, you see it too.
+- **"Very large" is 1000 changed lines or more.** Lock files count too.
+- **`a` works on this page too.** The page says which agent it applies, because it covers both panels.
+
+### v0.5, 3: fast setup and ports
+
+- **twinpatch uses the program `cp` with `--reflink=always`.** This fails if the disk has no copy-on-write, so there is never a slow normal copy. Rust has no function for this without a new dependency or `unsafe` code.
+- **On macOS the normal setup always runs,** because its `cp` has other options. Nobody tested this.
+- **If a copy works, the setup does not run at all.** If one of the folders cannot be copied, twinpatch deletes the copies in the worktree and runs the normal setup.
+- **A link in a folder is copied as a link.** If one link is absolute or leads out of the project, twinpatch does not copy the folder. With such a link, an agent could change files outside its worktree.
+- **The automatic tests use a small program in place of `cp`,** so that they work on every disk. By hand, on Btrfs: 20,000 files and 200 MB, two worktrees, 1.5 seconds for the full race with fake agents. A change in a copy did not change the real file.
+- **A port is free when twinpatch picks it.** Another program can take it before your server starts. This is rare.
+- **`PORT` replaces a `PORT` from your terminal** for the programs in a worktree.
+
+### v0.5, 4: advice from history
+
+- **The advice is one line before the question "Start the race?".** It uses the same history file as `twinpatch stats`.
+- **The limit of 10 counts for each agent.** If one of the two agents has fewer than 10 races in this project, the line says "only a hint".
+- **A race in which you kept nothing counts as a race without a winner.** So the wins together can be fewer than the races.
+- **If twinpatch cannot read the history, you see a warning, and the race can still start.**
+
+### v0.5, 5: review mode
+
+- **The first agent in `[race]` writes, the second one reviews.** So there is no new setting. To change it, change the order.
+- **The reviewer edits files in its own worktree,** which starts with the changes of the writer. So its suggestion is a real diff that your check can test, not a patch in a text. It asks for permission like every other agent.
+- **Version 2 has the changes of both agents.** Its time and cost in the table are only for the review, and a line under the table says so.
+- **Review mode has only plain text,** like team mode. The terminal screen shows two agents that work at the same time, and here they work one after the other.
+- **A review is not in the history.** The win rate counts races, and a review has no two competing results.
+
+### v0.5: problems that the last review found
+
+Each of these has a test that failed before the fix.
+
+- **A skipped test was missed** if the file name had a letter like "é". git writes such names in a different form.
+- **The removal of a submodule was missing in the applied result** if the git settings had `diff.submodule = log`. This problem was older than v0.5.
+- **A worktree stayed on the disk** if a copied folder had read-only folders in it.
+- **Hundreds of new `package.json` files could block the screen.** twinpatch now reads the names in the first 20 dependency files of each agent. For the others it only says that they changed.
+- **If there was no setup command, a warning still said that the setup runs.**
+- **The warning about a folder that cannot be read named the wrong folder.**
+- **One old test could wait forever,** because it did not read the output of twinpatch while it waited. Linux can give a pipe only 4 KB of space. The test now reads the output. Its checks are the same.
+
 ## Open problems
+
+- **A copied test can pass without running,** if your check has a fixed list of test files. twinpatch says "pass (not confirmed)" then. But if the output names the file for another reason, it says "pass".
 
 - **Nobody measured if team mode saves anything.** PLAN.md section 8 says to measure this before you claim it.
 

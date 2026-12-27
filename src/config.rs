@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -29,6 +29,9 @@ pub struct Config {
 pub struct Project {
     /// Runs once in each new worktree, for example "npm ci".
     pub setup: Option<String>,
+    /// Folders with dependencies, for example "node_modules". twinpatch copies them from the
+    /// project if the disk supports copy-on-write. Then the setup does not run.
+    pub copy: Vec<String>,
     /// Decides pass or fail, for example "npm test".
     pub check: Option<String>,
     check_timeout_minutes: f64,
@@ -54,6 +57,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             setup: None,
+            copy: Vec::new(),
             check: None,
             check_timeout_minutes: 10.0,
         }
@@ -139,6 +143,11 @@ impl Config {
         {
             return Err(format!(
                 "the model {model:?} is empty, or has a line break or a control code"
+            ));
+        }
+        if let Some(folder) = config.project.copy.iter().find(|f| !is_inner_folder(f)) {
+            return Err(format!(
+                "cannot copy {folder:?}. Use a folder inside the project, for example node_modules"
             ));
         }
         for minutes in [
@@ -232,6 +241,15 @@ pub fn is_simple_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// True for a simple path to a folder inside the project, but not to the data of git.
+fn is_inner_folder(path: &str) -> bool {
+    !path.is_empty()
+        && crate::agent::one_line(path) == path
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +277,28 @@ mod tests {
         let config = Config::parse("[agents.claude]\ncommand = \"mine\"").unwrap();
         assert_eq!(config.agent("claude").unwrap().command, "mine");
         assert_eq!(config.agent("codex").unwrap().command, CODEX);
+    }
+
+    #[test]
+    fn copies_only_folders_inside_the_project() {
+        let copy = |folder: &str| Config::parse(&format!("[project]\ncopy = [{folder:?}]"));
+        for good in ["node_modules", "web/node_modules", ".venv"] {
+            assert_eq!(copy(good).unwrap().project.copy, [good]);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/../../x",
+            "/etc",
+            "~/x/..",
+            ".git",
+            "a/.git",
+            "a\nb",
+        ] {
+            assert!(copy(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

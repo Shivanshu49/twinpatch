@@ -448,6 +448,7 @@ impl Team<'_> {
         let mut task = self.task(PLANNER, PLANNER, &self.run.base, prompt)?;
         task.read_only = true;
         task.setup = None;
+        task.copy.clear();
         task.check = None;
         Ok(task.work(self.events.clone(), self.stop.clone()).await)
     }
@@ -693,11 +694,7 @@ fn worker_prompt(goal: &str, task: &PlanTask) -> String {
 }
 
 fn reviewer_prompt(plan: &Plan, patch: &Patch, check: Option<&Check>) -> String {
-    const LIMIT: usize = 100_000;
-    let mut diff: String = patch.text.chars().take(LIMIT).collect();
-    if diff.len() < patch.text.len() {
-        diff += "\n(The diff is longer. Read the rest in the files.)";
-    }
+    let diff = patch.for_prompt();
     let check = check.map_or("not run".into(), |check| check.result.clone());
     format!(
         "You are the reviewer of a team of coding agents. Their changes are already in this \

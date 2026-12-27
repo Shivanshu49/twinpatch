@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{Event, clean};
 use crate::config::Config;
 use crate::race::Outcome;
-use crate::workspace::{Project, Run};
+use crate::workspace::{Patch, Project, Run};
 
 #[derive(Default)]
 pub struct Plain {
@@ -69,6 +69,12 @@ impl Plain {
             }
         }
         let project = &config.project;
+        if !project.copy.is_empty() {
+            let folders = project.copy.join(", ");
+            self.line(&format!(
+                "  copy: {folders} (instead of the setup, if the disk can do it)"
+            ));
+        }
         for (name, command) in [("setup", &project.setup), ("check", &project.check)] {
             let command = clean(command.as_deref().unwrap_or("not set"));
             self.line(&format!("  {name}: {command}"));
@@ -76,14 +82,8 @@ impl Plain {
         Ok(())
     }
 
-    /// Shows the results of a race and lets the user pick one.
-    /// Returns the name of the agent whose result was applied.
-    pub async fn choose(
-        &mut self,
-        project: &Project,
-        run: &Run,
-        outcomes: &[Outcome],
-    ) -> Result<Option<String>, String> {
+    /// Shows the results of a race. It is an error if there is no result at all.
+    pub fn results(&mut self, outcomes: &[Outcome]) -> Result<(), String> {
         self.line(&format!("\n{}", super::table(outcomes)));
         for outcome in outcomes {
             if let Some(error) = &outcome.error {
@@ -93,10 +93,25 @@ impl Plain {
         if outcomes.iter().all(|outcome| outcome.error.is_some()) {
             return Err("no agent finished its work".into());
         }
+        Ok(())
+    }
+
+    /// Lets the user pick one result. `suggestion` is a reviewer and only its own changes.
+    /// Returns the name of the agent whose result was applied.
+    pub async fn choose(
+        &mut self,
+        project: &Project,
+        run: &Run,
+        outcomes: &[Outcome],
+        suggestion: Option<(&str, &Patch)>,
+    ) -> Result<Option<String>, String> {
         let numbers = || outcomes.iter().enumerate().map(|(i, o)| (i + 1, &o.name));
-        let show: String = numbers()
+        let mut show: String = numbers()
             .map(|(number, name)| format!("[{number}] show {name} diff   "))
             .collect();
+        if let Some((name, _)) = suggestion {
+            show += &format!("[s] show only the changes of {name}   ");
+        }
         let pick: String = numbers()
             .map(|(number, name)| format!("[{number}] {name}   "))
             .collect();
@@ -130,11 +145,24 @@ impl Plain {
                         Err(error) => self.line(&format!("Not applied: {error}")),
                     }
                 }
+                Some("s") if let Some((_, patch)) = suggestion => {
+                    self.line(&format!("\n{}", patch.text));
+                }
                 Some(typed) => match find(typed) {
                     Some(outcome) => self.details(outcome),
                     None => self.line("Type a number, a or q."),
                 },
             }
+        }
+    }
+
+    /// Asks if the cross-tests were useful. `None` means that the user gave no clear answer.
+    pub async fn ask_about_cross_tests(&mut self) -> Option<bool> {
+        let question = "Did the cross-tests change your choice? y/n";
+        match self.ask(question).await?.to_lowercase().as_str() {
+            "y" => Some(true),
+            "n" => Some(false),
+            _ => None,
         }
     }
 

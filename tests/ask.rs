@@ -68,6 +68,33 @@ fn signed_out_agent_shows_what_to_do() {
 }
 
 #[test]
+fn a_wrong_api_key_names_the_variable_and_never_shows_the_key() {
+    let key = "sk-ant-api03-Secret_123456789";
+    let text = format!("Invalid API key: {key}. Fix it");
+    let (error, say) = (format!("error:{text}"), format!("say:{text}"));
+    let project = Project::with_agents(
+        &[
+            ("claude", &[&error]),
+            ("codex", &[&say]),
+            ("other", &[&error]),
+        ],
+        "",
+    );
+    // Some agents send an error, others only write a text and stop normally.
+    for (agent, variable) in [
+        ("claude", "ANTHROPIC_API_KEY"),
+        ("codex", "OPENAI_API_KEY"),
+        ("other", "the matching variable"),
+    ] {
+        let run = project.run(&["ask", agent, "go"], "");
+        let all = format!("{}{}", run.out, run.err);
+        assert!(all.contains("Invalid API key"), "{run:?}");
+        assert!(all.contains(&format!("heck {variable}")), "{run:?}");
+        assert!(!all.contains("Secret"), "{run:?}");
+    }
+}
+
+#[test]
 fn missing_program_and_crash_are_clear_errors() {
     let project = Project::with_agents(&[("fake", &["crash"])], "");
     let run = project.run(&["ask", "fake", "go"], "");

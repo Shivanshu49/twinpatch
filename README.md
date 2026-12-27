@@ -2,7 +2,7 @@
 
 Give one coding task to two AI agents. Compare the results. Keep the better one.
 
-> **Status: v0.4, tested only with a fake agent.** No real agent ran yet, and there is no release. [PROGRESS.md](PROGRESS.md) lists what is open. `twinpatch` is a working name.
+> **Status: v0.5, tested only with a fake agent.** No real agent ran yet, and there is no release. [PROGRESS.md](PROGRESS.md) lists what is open. `twinpatch` is a working name.
 
 ![How twinpatch works](docs/how-it-works.png)
 
@@ -17,6 +17,8 @@ Many developers pay for more than one coding agent, such as Claude Code, Codex a
 3. twinpatch runs your tests on both results.
 4. You see both diffs with test result, time and reported cost.
 5. You pick one. twinpatch puts it in your branch, not committed.
+
+**Review mode** lets one agent write and another one review and repair it. You pick the version.
 
 **Team mode** lets a strong model plan a big goal and cheaper agents do the small tasks in parallel.
 
@@ -35,6 +37,7 @@ Many developers pay for more than one coding agent, such as Claude Code, Codex a
 | [ROADMAP.md](ROADMAP.md) | Steps, dates and the prompt for each step |
 | [PROGRESS.md](PROGRESS.md) | What is done, decisions and open problems |
 | [USAGE.md](USAGE.md) | How to use the tool |
+| [REAL-TEST.md](REAL-TEST.md) | Ten commands to test it with real Claude and Codex |
 | [AGENTS.md](AGENTS.md) | Rules for the coding agent that builds this |
 | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | The diagram, explained |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Similar tools, login rules and sources |

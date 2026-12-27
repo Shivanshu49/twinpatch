@@ -122,3 +122,72 @@ fn stats_count_wins_for_all_projects_or_one() {
     let row = row(&["stats"], "a ").join(" ");
     assert!(row.contains("4 of 4") && row.contains("$1.68"), "{row}");
 }
+
+/// The path of the history file.
+fn history_file(project: &Project) -> std::path::PathBuf {
+    project.base.join("data/twinpatch/history.jsonl")
+}
+
+#[test]
+fn shows_who_won_before_a_race() {
+    let project = project("");
+    let first = project.run(&["race", "go"], "n\n");
+    assert!(first.out.contains("no races in this project"), "{first:?}");
+
+    race(&project, "1");
+    race(&project, "1");
+    race(&project, "2");
+    let other = "{\"time\":1,\"run\":\"x\",\"project\":\"/other\",\"winner\":\"b\",\"agents\":\
+                 [{\"name\":\"b\",\"finished\":true,\"check\":null,\"seconds\":1,\"files\":1,\
+                 \"added\":1,\"removed\":0,\"cost\":null}]}\n";
+    let three = history(&project);
+    std::fs::write(history_file(&project), format!("{three}{other}")).unwrap();
+
+    // The user sees it before the question. A race in another project does not count.
+    let run = project.run(&["race", "go"], "n\n");
+    let (before, _) = run.out.split_once("Start the race?").unwrap();
+    assert!(before.contains("a won 2 of 3, b won 1 of 3"), "{run:?}");
+    assert!(before.contains("only a hint"), "{run:?}");
+
+    // With nine races it is still a hint. With ten it is not.
+    std::fs::write(history_file(&project), three.repeat(3)).unwrap();
+    let run = project.run(&["race", "go"], "n\n");
+    assert!(run.out.contains("a won 6 of 9") && run.out.contains("only a hint"));
+    let ten = three.repeat(3) + three.lines().next().unwrap() + "\n";
+    std::fs::write(history_file(&project), ten).unwrap();
+    let run = project.run(&["race", "go"], "n\n");
+    assert!(run.out.contains("a won 7 of 10"), "{run:?}");
+    assert!(!run.out.contains("only a hint"), "{run:?}");
+}
+
+#[test]
+fn the_advice_never_picks_an_agent() {
+    let project = project("");
+    race(&project, "1");
+    let always = history(&project).repeat(20);
+    std::fs::write(history_file(&project), always).unwrap();
+    // `a` always won. Still, both agents work, and the user decides.
+    let run = project.run(&["race", "go"], "y\nq\n");
+    assert!(run.out.contains("a won 20 of 20, b won 0 of 20"), "{run:?}");
+    assert!(run.out.contains("[a] * working") && run.out.contains("[b] * working"));
+    assert!(run.out.contains("Nothing was applied"), "{run:?}");
+}
+
+#[test]
+fn a_broken_history_does_not_stop_a_race() {
+    let project = project("");
+    // The file is a folder, so twinpatch cannot read it.
+    std::fs::create_dir_all(history_file(&project)).unwrap();
+    let run = project.run(&["race", "go"], "y\nq\n");
+    assert!(run.ok && run.err.contains("warning"), "{run:?}");
+    assert!(run.out.contains("[b] * working"), "{run:?}");
+
+    // An agent that is new in this project has no numbers yet.
+    std::fs::remove_dir(history_file(&project)).unwrap();
+    race(&project, "1");
+    let old = history(&project).replace("\"name\":\"b\"", "\"name\":\"old\\u001b[2J\"");
+    std::fs::write(history_file(&project), old + "{broken\n").unwrap();
+    let run = project.run(&["race", "go"], "n\n");
+    assert!(run.out.contains("a won 1 of 1, b has no races"), "{run:?}");
+    assert!(!run.out.contains('\u{1b}'), "{run:?}");
+}

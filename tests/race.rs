@@ -134,13 +134,22 @@ fn a_question_does_not_stop_the_other_agent_or_count_as_work() {
     let mut child = project.start(&["race", "go"]);
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"y\n").unwrap();
+    // Read the output all the time. The system can give a pipe only 4 KB of space. Then twinpatch
+    // would wait for a reader, and this test would wait for twinpatch.
+    let mut output = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        text
+    });
     let start = Instant::now();
     wait_until("agent b works while a waits", || marker.exists());
     std::thread::sleep(Duration::from_millis(2100).saturating_sub(start.elapsed()));
     stdin.write_all(b"y\nq\n").unwrap();
-    let run = finish(child);
-    assert_eq!(run.out.matches("[b] line").count(), 300);
-    let time = run.out.lines().find(|line| line.starts_with("Time"));
+    finish(child);
+    let out = reader.join().unwrap();
+    assert_eq!(out.matches("[b] line").count(), 300);
+    let time = out.lines().find(|line| line.starts_with("Time"));
     assert!(time.unwrap().contains("0m 00s"), "{time:?}");
 }
 
@@ -300,4 +309,24 @@ fn ctrl_c_works_at_every_question() {
     assert!(!finish(child).ok);
     drop(stdin);
     assert_clean(&project);
+}
+
+#[test]
+fn a_git_setting_cannot_hide_a_change_of_a_submodule() {
+    let project = two_agents(
+        &["delete-folder:sub", "write:a.txt=1"],
+        &["write:b.txt=1"],
+        "",
+    );
+    let id = project.git(&["rev-parse", "HEAD"]);
+    let entry = format!("160000,{},sub", id.trim());
+    project.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    project.git(&["commit", "-q", "-m", "sub"]);
+    std::fs::create_dir(project.root.join("sub")).unwrap();
+    project.git(&["config", "diff.submodule", "log"]);
+    project.git(&["config", "diff.ignoreSubmodules", "all"]);
+    let run = project.run(&["race", "go"], "y\n1\na\n1\n");
+    assert!(run.out.contains("are in your project"), "{run:?}");
+    let status = ["-c", "diff.ignoreSubmodules=none", "status", "--porcelain"];
+    assert_eq!(project.git(&status), " A a.txt\n D sub\n");
 }

@@ -107,6 +107,10 @@ async fn main() -> Result<()> {
                     state,
                     prompt: request.prompt.iter().map(block_text).collect(),
                 };
+                // "error:text" makes the whole prompt fail with this message.
+                if let Some(text) = actions.iter().find_map(|a| a.strip_prefix("error:")) {
+                    return responder.respond_with_error(Error::new(-32603, text));
+                }
                 // Work in a separate task, so that this agent can still receive messages.
                 connection.spawn(async move {
                     if actions.is_empty() {
@@ -186,6 +190,7 @@ impl Turn {
                 Ok(())
             }
             "signed-out" => Ok(()),
+            "env" => self.say(&format!("{value}={:?}\n", std::env::var(value).ok())),
             "say-file" => self.say(&std::fs::read_to_string(value).unwrap()),
             "model" => self.say(&format!("model={}", self.state.model)),
             // Says if a text is in the prompt. The word "do:expect:..." itself does not count.
@@ -223,6 +228,23 @@ impl Turn {
             }
             "delete" => {
                 std::fs::remove_file(self.state.folder.join(value)).unwrap();
+                Ok(())
+            }
+            // Writes many package.json files, like an `npm install` that git does not ignore.
+            "many" => {
+                for number in 1..=value.parse::<u32>().unwrap() {
+                    let content = r#"{"dependencies":{"zod":"1"}}"#;
+                    self.write(&format!("m/{number}/package.json={content}"))?;
+                }
+                Ok(())
+            }
+            "delete-folder" => {
+                std::fs::remove_dir_all(self.state.folder.join(value)).unwrap();
+                Ok(())
+            }
+            "link" => {
+                let (path, target) = value.split_once('=').unwrap();
+                std::os::unix::fs::symlink(target, self.state.folder.join(path)).unwrap();
                 Ok(())
             }
             "binary" => {

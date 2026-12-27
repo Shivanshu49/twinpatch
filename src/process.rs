@@ -2,13 +2,17 @@
 //!
 //! twinpatch does not start an agent directly. It starts itself again as a small "guard":
 //!
-//!   twinpatch guard --parent <twinpatch> --run <run ID> --folder <folder> -- <program> <arguments>
+//!   twinpatch guard --parent <twinpatch> --run <run ID> --folder <folder> --port <port>
+//!     -- <program> <arguments>
 //!
 //! The guard and everything it starts are one "process group", which can be stopped together.
 //! The guard also watches twinpatch. If twinpatch crashes, the guard stops the whole group.
 
+use std::collections::BTreeSet;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -20,6 +24,7 @@ use crate::workspace::GIT_VARIABLES;
 pub fn guarded(
     run: &str,
     folder: &Path,
+    port: u16,
     command: &[String],
 ) -> Result<(PathBuf, Vec<String>), String> {
     let program = std::env::current_exe()
@@ -27,9 +32,9 @@ pub fn guarded(
     let folder = folder
         .to_str()
         .ok_or("the folder name is not valid text (UTF-8)")?;
-    let parent = std::process::id().to_string();
+    let (parent, port) = (std::process::id().to_string(), port.to_string());
     let mut arguments: Vec<String> = [
-        "guard", "--parent", &parent, "--run", run, "--folder", folder, "--",
+        "guard", "--parent", &parent, "--run", run, "--folder", folder, "--port", &port, "--",
     ]
     .map(String::from)
     .to_vec();
@@ -37,8 +42,26 @@ pub fn guarded(
     Ok((program, arguments))
 }
 
+/// Finds a free port for the variable PORT. It never gives the same port two times.
+pub fn free_port() -> Result<u16, String> {
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let failed = |error: std::io::Error| format!("cannot find a free port: {error}");
+    for _ in 0..100 {
+        // With port 0, the system picks a free port. It is free again after this line.
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(failed)?
+            .port();
+        if GIVEN.lock().is_ok_and(|mut given| given.insert(port)) {
+            return Ok(port);
+        }
+    }
+    Err("cannot find a free port".into())
+}
+
 /// The guard itself. It runs `command` in `folder` and ends with the same exit code.
-pub async fn guard(parent: u32, folder: &Path, command: &[String]) -> ExitCode {
+/// The program finds `port` in the variable PORT.
+pub async fn guard(parent: u32, folder: &Path, port: Option<u16>, command: &[String]) -> ExitCode {
     let Some((program, arguments)) = command.split_first() else {
         return ExitCode::from(127);
     };
@@ -48,6 +71,9 @@ pub async fn guard(parent: u32, folder: &Path, command: &[String]) -> ExitCode {
     let mut start = Command::new(program);
     for variable in GIT_VARIABLES {
         start.env_remove(variable);
+    }
+    if let Some(port) = port {
+        start.env("PORT", port.to_string());
     }
     let mut child = match start.args(arguments).current_dir(folder).spawn() {
         Ok(child) => child,

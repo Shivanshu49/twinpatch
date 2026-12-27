@@ -15,11 +15,16 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::duration;
 use crate::agent::{Event, Stop, stopped};
+use crate::cross::Cross;
+use crate::decide::{self, TITLE as DECISION};
 use crate::race::{Outcome, Racer};
-use crate::workspace::{Project, Run};
+use crate::workspace::Project;
 
 const HELP: &str =
-    "Tab other agent  y/n answer  d diff  a apply  x stop agent  q quit  arrows scroll";
+    "Tab other  y/n answer  c compare  d diff  t cross-tests  a apply  x stop  q quit";
+
+/// The title of the page with the cross-tests.
+const CROSS: &str = "Cross-tests";
 
 /// The part of the text of an agent that is kept for the screen.
 const LOG_SIZE: usize = 20_000;
@@ -71,6 +76,10 @@ struct App {
     panels: Vec<Panel>,
     focus: usize,
     page: Option<Page>,
+    /// The table of the cross-tests. Empty if there is none.
+    cross: String,
+    /// The text of the decision screen. Empty until both agents are finished.
+    decision: String,
     message: String,
     /// True after the first "q".
     quitting: bool,
@@ -80,7 +89,7 @@ struct App {
 /// Results that are finished move into `outcomes`. Agents that still work stay in `racers`.
 pub async fn race(
     project: &Project,
-    run: &Run,
+    cross: &mut Cross<'_>,
     task: &str,
     racers: &mut Vec<Racer>,
     events: mpsc::Receiver<(String, Event)>,
@@ -93,7 +102,7 @@ pub async fn race(
     // This also makes sure that a crash ("panic") gives the terminal back first.
     let mut terminal = ratatui::try_init().map_err(failed)?;
     let end = app
-        .run(&mut terminal, project, run, racers, events, stop)
+        .run(&mut terminal, project, cross, racers, events, stop)
         .await;
     ratatui::restore();
     outcomes.extend(app.panels.into_iter().filter_map(|panel| panel.outcome));
@@ -135,6 +144,8 @@ impl App {
             panels: names.iter().map(panel).collect(),
             focus: 0,
             page: None,
+            cross: String::new(),
+            decision: String::new(),
             message: String::new(),
             quitting: false,
         }
@@ -144,7 +155,7 @@ impl App {
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
         project: &Project,
-        run: &Run,
+        cross: &mut Cross<'_>,
         racers: &mut Vec<Racer>,
         mut events: mpsc::Receiver<(String, Event)>,
         stop: Stop,
@@ -174,7 +185,20 @@ impl App {
             }
             while let Some(index) = racers.iter().position(Racer::is_finished) {
                 let outcome = racers.remove(index).finish().await;
-                self.finished(outcome);
+                if let Some(outcome) = cross.take(outcome) {
+                    self.finished(outcome);
+                }
+                if racers.is_empty() {
+                    let panels = self.panels.iter();
+                    let outcomes: Vec<&Outcome> =
+                        panels.filter_map(|panel| panel.outcome.as_ref()).collect();
+                    // Nobody reads these events. The table shows what is not finished.
+                    let (unused, _) = mpsc::channel(1);
+                    racers.extend(cross.next(&outcomes, &unused));
+                    let decision = decide::summary(cross.run, &outcomes, Some(cross));
+                    self.crossed(&cross.table(), cross.is_finished());
+                    self.decided(&decision);
+                }
             }
             match action {
                 Action::Nothing => {}
@@ -188,7 +212,7 @@ impl App {
                 Action::Apply(index) => {
                     let panel = &self.panels[index];
                     if let Some(outcome) = &panel.outcome {
-                        match project.apply(run, &panel.name, &outcome.patch) {
+                        match project.apply(cross.run, &panel.name, &outcome.patch) {
                             Ok(()) => return Ok(End::Applied(panel.name.clone())),
                             Err(error) => {
                                 self.page = Some(Page::new("Not applied", &error));
@@ -232,6 +256,40 @@ impl App {
         }
     }
 
+    /// Remembers the new text of the decision screen.
+    fn decided(&mut self, text: &str) {
+        // The first time, it opens by itself. But it never covers a page that the user opened.
+        let is_first = self.decision.is_empty() && self.page.is_none();
+        self.decision = text.into();
+        if is_first || self.shows(DECISION) {
+            self.page = Some(Page::new(DECISION, text));
+        }
+    }
+
+    /// Remembers the new table of the cross-tests.
+    fn crossed(&mut self, table: &str, finished: bool) {
+        self.cross = table.into();
+        // An open table shows the new results at once.
+        if self.shows(CROSS) {
+            self.page = Some(Page::new(CROSS, table));
+        }
+        if finished {
+            self.message =
+                "The cross-tests are finished (t). Look at the diffs (d), then apply one (a)."
+                    .into();
+        }
+    }
+
+    /// True if the page with this title is open.
+    fn shows(&self, title: &str) -> bool {
+        self.page.as_ref().is_some_and(|page| page.title == title)
+    }
+
+    /// True if a page is open that is about both agents.
+    fn shows_both(&self) -> bool {
+        self.shows(DECISION) || self.shows(CROSS)
+    }
+
     fn key(&mut self, key: KeyEvent) -> Action {
         // In this screen the terminal sends Ctrl+C as a key, not as a signal.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -241,12 +299,14 @@ impl App {
         self.message.clear();
         let focus = self.focus;
         let everyone_finished = self.panels.iter().all(|panel| panel.outcome.is_some());
+        let (decision_open, cross_open) = (self.shows(DECISION), self.shows(CROSS));
+        let shows_both = decision_open || cross_open;
         let panel = &mut self.panels[focus];
         match key.code {
             KeyCode::Tab => {
                 self.focus = (focus + 1) % self.panels.len();
                 // If a diff is open, show the diff of the other agent.
-                if self.page.take().is_some() {
+                if !shows_both && self.page.take().is_some() {
                     self.open_diff();
                 }
             }
@@ -259,10 +319,20 @@ impl App {
             },
             KeyCode::Char('n') => panel.answer(false),
             KeyCode::Char('d') => {
-                if self.page.take().is_none() {
+                if self.page.take().is_none() || shows_both {
                     self.open_diff();
                 }
             }
+            KeyCode::Char('c') if self.decision.is_empty() => {
+                self.message = "The agents are not finished yet.".into();
+            }
+            KeyCode::Char('c') if decision_open => self.page = None,
+            KeyCode::Char('c') => self.page = Some(Page::new(DECISION, &self.decision)),
+            KeyCode::Char('t') if self.cross.is_empty() => {
+                self.message = "There are no cross-tests to show.".into();
+            }
+            KeyCode::Char('t') if cross_open => self.page = None,
+            KeyCode::Char('t') => self.page = Some(Page::new(CROSS, &self.cross)),
             KeyCode::Esc => self.page = None,
             KeyCode::Char('x') if panel.outcome.is_none() => {
                 panel.stage = "stopping".into();
@@ -341,7 +411,16 @@ impl App {
             title,
         );
         match &self.page {
-            Some(page) => page.draw(frame, main),
+            Some(page) => {
+                // Such a page covers both agents, so it must say which one "a" applies.
+                let hint = if self.shows_both() {
+                    let name = &self.panels[self.focus].name;
+                    format!(" a: apply {name}  Tab: other  Esc: close ")
+                } else {
+                    " d or Esc: close ".into()
+                };
+                page.draw(frame, main, hint);
+            }
             None => {
                 let areas =
                     Layout::horizontal(vec![Constraint::Fill(1); self.panels.len()]).split(main);
@@ -468,12 +547,12 @@ impl Page {
         }
     }
 
-    fn draw(&self, frame: &mut Frame, area: Rect) {
+    fn draw(&self, frame: &mut Frame, area: Rect, hint: String) {
         let position = format!(" line {} of {} ", self.scroll + 1, self.lines.len());
         let block = Block::bordered()
             .title(format!(" {} ", self.title))
             .title_bottom(position)
-            .title_bottom(Line::from(" d or Esc: close ").right_aligned());
+            .title_bottom(Line::from(hint).right_aligned());
         let inside = block.inner(area);
         frame.render_widget(block, area);
         // Only the visible lines are prepared, because a diff can be very long.
@@ -570,6 +649,8 @@ mod tests {
                 passed,
                 result: if passed { "pass" } else { "fail (2)" }.into(),
                 output: "2 tests failed".into(),
+                text: String::new(),
+                first_failure: None,
             }),
             time: Duration::from_secs(250),
             ..Outcome::new(name.into())
@@ -619,6 +700,84 @@ mod tests {
         assert!(text.contains("+new from codex") && text.contains("2 tests failed"));
         press(&mut app, KeyCode::Char('d'));
         assert!(!screen(&mut app, 80, 24).contains("+new from"));
+    }
+
+    #[test]
+    fn the_decision_opens_first_at_80x24() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.message.contains("not finished"), "{}", app.message);
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", false));
+
+        // It opens by itself, and it shows no diff.
+        app.decided("Tests   claude pass, codex fail (2)\nRisk    CI: a.yml");
+        let text = screen(&mut app, 80, 24);
+        for part in ["What is different", "codex fail (2)", "CI: a.yml"] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        assert!(!text.contains("+new from"));
+        // This page covers both agents, so it must say which one "a" applies.
+        assert!(text.contains("a: apply claude"), "{text}");
+        press(&mut app, KeyCode::Tab);
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("What is different") && text.contains("a: apply codex"));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Apply(1));
+
+        // New results change the open page, but they never open it again.
+        app.decided("Tests   new");
+        assert!(screen(&mut app, 80, 24).contains("Tests   new"));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(screen(&mut app, 80, 24).contains("+new from codex"));
+        app.decided("Tests   newer");
+        assert!(screen(&mut app, 80, 24).contains("+new from codex"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(screen(&mut app, 80, 24).contains("Tests   newer"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!screen(&mut app, 80, 24).contains("Tests   newer"));
+        app.message.clear();
+        assert!(screen(&mut app, 80, 24).contains("c compare"));
+    }
+
+    #[test]
+    fn the_decision_does_not_close_an_open_diff() {
+        let mut app = app();
+        app.finished(outcome("claude", true));
+        press(&mut app, KeyCode::Char('d'));
+        app.finished(outcome("codex", true));
+        app.decided("Tests   pass");
+        assert!(screen(&mut app, 80, 24).contains("+new from claude"));
+    }
+
+    #[test]
+    fn t_shows_the_cross_tests_at_80x24() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.message.contains("no cross-tests"), "{}", app.message);
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", true));
+
+        // The user can already apply a result while the cross-tests run.
+        app.crossed("claude tests on codex   not finished", false);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(screen(&mut app, 80, 24).contains("claude tests on codex   not finished"));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Apply(0));
+
+        // An open table shows new results at once. An open diff stays.
+        app.crossed("claude tests on codex   fail (1)", true);
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("fail (1)") && !text.contains("not finished"));
+        assert!(text.contains("cross-tests are finished"), "{text}");
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!screen(&mut app, 80, 24).contains("tests on"));
+        press(&mut app, KeyCode::Char('d'));
+        app.crossed("claude tests on codex   pass", true);
+        assert!(screen(&mut app, 80, 24).contains("+new from claude"));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(screen(&mut app, 80, 24).contains("claude tests on codex   pass"));
+        press(&mut app, KeyCode::Esc);
+        app.message.clear();
+        assert!(screen(&mut app, 80, 24).contains("t cross-tests"));
     }
 
     #[test]

@@ -11,9 +11,10 @@ Open `how-it-works.excalidraw` at https://excalidraw.com (menu, then Open) to ed
 3. twinpatch starts agent A and agent B. It talks to them with ACP.
 4. Each agent edits files in its own worktree. When an agent asks for permission, twinpatch shows you the question.
 5. When an agent stops, twinpatch runs your check command, for example `npm test`.
-6. You compare the diffs, test results, time and reported cost.
-7. You pick one. twinpatch applies its diff to your branch and leaves it uncommitted.
-8. twinpatch saves the result, so that you can later see which agent wins on your projects.
+6. When both agents are finished, twinpatch runs the new tests of A on the code of B, and the reverse. Each cross-test has its own temporary worktree and starts no agent. A failure is a question for you, not a verdict.
+7. You compare the diffs, test results, time and reported cost.
+8. You pick one. twinpatch applies its diff to your branch and leaves it uncommitted.
+9. twinpatch saves the result, so that you can later see which agent wins on your projects.
 
 ## Team mode (later)
 

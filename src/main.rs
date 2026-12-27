@@ -3,8 +3,12 @@
 mod agent;
 mod check;
 mod config;
+mod copy;
+mod cross;
+mod decide;
 mod process;
 mod race;
+mod review;
 mod store;
 mod team;
 mod ui;
@@ -20,7 +24,8 @@ use tokio::sync::{mpsc, watch};
 
 use agent::Stop;
 use config::Config;
-use race::{Racer, Task};
+use cross::Cross;
+use race::{Outcome, Racer, Task};
 use ui::plain::Plain;
 use ui::screen::End;
 use workspace::{Project, Run};
@@ -45,7 +50,12 @@ enum Command {
         /// Use plain text also in a terminal, without the full screen
         #[arg(long)]
         plain: bool,
+        /// Do not run the tests of each agent on the code of the other one
+        #[arg(long)]
+        no_cross: bool,
     },
+    /// Let one agent do a task and another one review it. You pick the version
+    Review { task: String },
     /// Let a planner split a big goal into tasks, and let other agents do them
     Team { goal: String },
     /// Show how often each agent won
@@ -67,6 +77,9 @@ enum Command {
         run: String,
         #[arg(long)]
         folder: PathBuf,
+        /// The program gets this number in the variable PORT
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -78,12 +91,18 @@ async fn main() -> ExitCode {
         Command::Guard {
             parent,
             folder,
+            port,
             command,
             run: _, // Only visible in the process list, so that a run can be found there.
-        } => return process::guard(parent, &folder, &command).await,
+        } => return process::guard(parent, &folder, port, &command).await,
         Command::Init => init(),
         Command::Doctor => doctor(),
-        Command::Race { task, plain } => race(&task, plain).await,
+        Command::Race {
+            task,
+            plain,
+            no_cross,
+        } => race(&task, plain, !no_cross).await,
+        Command::Review { task } => review(&task).await,
         Command::Team { goal } => team(&goal).await,
         Command::Stats { project } => stats(project),
         Command::Clean => clean().await,
@@ -195,14 +214,24 @@ fn find_program(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn race(prompt: &str, plain: bool) -> Result<(), String> {
+async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String> {
     let (project, config) = open_project()?;
     let names = config.racers()?;
     project.check_clean()?;
 
     let mut screen = Plain::default();
     screen.line("A race uses about double the credits, because two agents do the same work.");
+    if cross_tests {
+        screen.line(
+            "After that, cross-tests can run setup and check up to two more times. \
+             They use no credits. Turn them off with --no-cross.",
+        );
+    }
     screen.commands(&config, &names)?;
+    match store::advice(&project.root, &names) {
+        Ok(text) => screen.line(&text),
+        Err(error) => eprintln!("warning: {error}"),
+    }
     let stop = stop_on_signal()?;
     if !confirm_start(&mut screen, "Start the race?", &stop).await? {
         return Ok(());
@@ -220,26 +249,28 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
         .map(|task| Racer::start(task, sender.clone(), stop.clone()))
         .collect();
     drop(sender);
+    let mut cross = Cross::new(&run, &config, stop.clone(), cross_tests);
 
     let mut outcomes = Vec::new();
     let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let result = if is_terminal && !plain {
         let end = ui::screen::race(
             &project,
-            &run,
+            &mut cross,
             prompt,
             &mut racers,
             events,
-            stop,
+            stop.clone(),
             &mut outcomes,
         )
         .await;
         for racer in racers {
             println!("Stopping {}...", racer.name);
             racer.stop();
-            outcomes.push(racer.finish().await);
+            outcomes.extend(cross.take(racer.finish().await));
         }
-        screen.line(&ui::table(&outcomes));
+        cross.end();
+        screen.line(&format!("{}\n{}", ui::table(&outcomes), cross.table()));
         end.map(|end| match end {
             End::Applied(name) => {
                 screen.applied(&name);
@@ -260,31 +291,92 @@ async fn race(prompt: &str, plain: bool) -> Result<(), String> {
             }
         };
         screen.show(events, finish).await;
-        if *stop.borrow() {
-            Err("stopped".into())
-        } else {
-            tokio::select! {
-                result = screen.choose(&project, &run, &outcomes) => result,
-                () = agent::stopped(stop) => Err("stopped".into()),
-            }
-        }
+        compare(&mut screen, &project, &outcomes, &mut cross, stop.clone()).await
     };
+    let mut changed_choice = None;
+    if matches!(result, Ok(Some(_))) && cross.found_difference() {
+        // The result is already in the project, so Ctrl+C only skips this question.
+        changed_choice = tokio::select! {
+            answer = screen.ask_about_cross_tests() => answer,
+            () = agent::stopped(stop) => None,
+        };
+    }
     // The history is less important than the result, so an error here is only a warning.
     if let Ok(winner) = &result
         && outcomes.iter().any(|outcome| outcome.error.is_none())
         && let Err(error) = store::save(
             &config.history,
-            &run.id,
-            &project.root,
+            &run,
             prompt,
             &outcomes,
             winner.as_deref(),
+            cross.results(),
+            changed_choice,
         )
     {
         eprintln!("warning: {error}");
     }
     run.remove()?;
     result.map(drop)
+}
+
+/// Plain text: shows the results, runs the cross-tests and lets the user pick a result.
+async fn compare(
+    screen: &mut Plain,
+    project: &Project,
+    outcomes: &[Outcome],
+    cross: &mut Cross<'_>,
+    stop: Stop,
+) -> Result<Option<String>, String> {
+    if *stop.borrow() {
+        return Err("stopped".into());
+    }
+    // The results come first, because the cross-tests can take some minutes.
+    screen.results(outcomes)?;
+    let (sender, events) = mpsc::channel(100);
+    let work = async {
+        let outcomes: Vec<&Outcome> = outcomes.iter().collect();
+        while let Some(racer) = cross.next(&outcomes, &sender) {
+            cross.take(racer.finish().await);
+        }
+    };
+    // Ctrl+C also stops a cross-test. Then this waits until all its processes are gone.
+    screen.show(events, work).await;
+    if *stop.borrow() {
+        return Err("stopped".into());
+    }
+    let table = cross.table();
+    if !table.is_empty() {
+        screen.line(&format!("\n{}", table.trim_end()));
+    }
+    let results: Vec<&Outcome> = outcomes.iter().collect();
+    let summary = decide::summary(cross.run, &results, Some(cross));
+    screen.line(&format!("\n{}\n{}", decide::TITLE, summary.trim_end()));
+    tokio::select! {
+        result = screen.choose(project, cross.run, outcomes, None) => result,
+        () = agent::stopped(stop) => Err("stopped".into()),
+    }
+}
+
+async fn review(prompt: &str) -> Result<(), String> {
+    let (project, config) = open_project()?;
+    let names @ [writer, reviewer] = config.racers()?;
+    project.check_clean()?;
+
+    let mut screen = Plain::default();
+    screen.line(&format!(
+        "Review mode uses credits of both agents, one after the other: \
+         {writer} writes, {reviewer} reviews."
+    ));
+    screen.commands(&config, &names)?;
+    let stop = stop_on_signal()?;
+    if !confirm_start(&mut screen, "Start the writer?", &stop).await? {
+        return Ok(());
+    }
+    let mut run = Run::create(&project)?;
+    let result = review::run(&project, &run, &config, prompt, &mut screen, stop).await;
+    run.remove()?;
+    result
 }
 
 async fn team(goal: &str) -> Result<(), String> {
