@@ -224,6 +224,10 @@ async fn race(prompt: &str, plain: bool, cross_tests: bool) -> Result<(), String
         );
     }
     screen.commands(&config, &names)?;
+    match store::advice(&project.root, &names) {
+        Ok(text) => screen.line(&text),
+        Err(error) => eprintln!("warning: {error}"),
+    }
     let stop = stop_on_signal()?;
     if !confirm_start(&mut screen, "Start the race?", &stop).await? {
         return Ok(());

@@ -120,8 +120,11 @@ struct Numbers {
     costs: Vec<Cost>,
 }
 
-/// Prints the statistics. With `project`, only the races of that project count.
-pub fn stats(project: Option<&Path>) -> Result<(), String> {
+/// Below this number of races, a win rate is only a hint.
+const ENOUGH: u32 = 10;
+
+/// Reads the history. With `project`, only the races of that project count.
+fn read(project: Option<&Path>) -> Result<Vec<Race>, String> {
     let file = file()?;
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
@@ -145,13 +148,13 @@ pub fn stats(project: Option<&Path>) -> Result<(), String> {
         let project = project.display().to_string();
         races.retain(|race| race.project == project);
     }
-    if races.is_empty() {
-        println!("There are no races in the history yet.");
-        return Ok(());
-    }
+    Ok(races)
+}
 
+/// Adds up the numbers of each agent.
+fn numbers(races: &[Race]) -> BTreeMap<&str, Numbers> {
     let mut agents: BTreeMap<&str, Numbers> = BTreeMap::new();
-    for race in &races {
+    for race in races {
         for entry in &race.agents {
             let numbers = agents.entry(&entry.name).or_default();
             numbers.races += 1;
@@ -162,6 +165,43 @@ pub fn stats(project: Option<&Path>) -> Result<(), String> {
             numbers.costs.extend(entry.cost.clone());
         }
     }
+    agents
+}
+
+/// Says how often each agent won in this project. It only informs the user.
+/// twinpatch never uses these numbers to skip a race or to pick an agent.
+pub fn advice(project: &Path, names: &[&str]) -> Result<String, String> {
+    let races = read(Some(project))?;
+    if races.is_empty() {
+        return Ok("  history: no races in this project yet".into());
+    }
+    let agents = numbers(&races);
+    let mut is_hint = false;
+    let line = names.iter().map(|name| {
+        let (wins, races) = agents.get(name).map_or((0, 0), |n| (n.wins, n.races));
+        is_hint |= races < ENOUGH;
+        match races {
+            0 => format!("{name} has no races"),
+            _ => format!("{name} won {wins} of {races}"),
+        }
+    });
+    let line = line.collect::<Vec<_>>().join(", ");
+    let hint = if is_hint {
+        " (fewer than 10 races, so this is only a hint)"
+    } else {
+        ""
+    };
+    Ok(format!("  history of this project: {line}{hint}"))
+}
+
+/// Prints the statistics. With `project`, only the races of that project count.
+pub fn stats(project: Option<&Path>) -> Result<(), String> {
+    let races = read(project)?;
+    if races.is_empty() {
+        println!("There are no races in the history yet.");
+        return Ok(());
+    }
+    let agents = numbers(&races);
     let row = |cells: [&str; 7]| {
         let [name, rest @ ..] = cells;
         let rest: String = rest.iter().map(|cell| format!("{cell:<14}")).collect();
@@ -199,7 +239,7 @@ pub fn stats(project: Option<&Path>) -> Result<(), String> {
         let total = answers.len();
         println!("\nCross-tests changed your choice: {changed} of {total} answers");
     }
-    if races.len() < 10 {
+    if races.len() < ENOUGH as usize {
         println!("\nWith fewer than 10 races, this is only a hint.");
     }
     Ok(())

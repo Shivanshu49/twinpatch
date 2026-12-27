@@ -82,6 +82,8 @@ twinpatch race --plain "Add pagination to GET /orders"    # text only, no screen
 twinpatch race --no-cross "Add pagination to GET /orders" # without cross-tests
 ```
 
+Before the question "Start the race?", twinpatch shows how often each agent won in this project, for example `claude won 3 of 5, codex won 1 of 5`. Below 10 races it says that this is only a hint. A race without a chosen result counts as a race, but nobody won it. twinpatch never skips a race and never picks an agent because of these numbers.
+
 Example of the result. The numbers are invented:
 
 ```text

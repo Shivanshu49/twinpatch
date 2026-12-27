@@ -14,6 +14,7 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 | v0.5, 1: small fixes | Done with the fake agent |
 | v0.5, 2: decision screen | Done with the fake agent |
 | v0.5, 3: fast setup and ports | Done with the fake agent. Copy-on-write tested by hand on Btrfs |
+| v0.5, 4: advice from history | Done with the fake agent |
 
 ## Decisions
 
@@ -119,6 +120,13 @@ Branch `build/v0.5`. Everything here was tested only with the fake agent, never 
 - **The automatic tests use a small program in place of `cp`,** so that they work on every disk. By hand, on Btrfs: 20,000 files and 200 MB, two worktrees, 1.5 seconds for the full race with fake agents. A change in a copy did not change the real file.
 - **A port is free when twinpatch picks it.** Another program can take it before your server starts. This is rare.
 - **`PORT` replaces a `PORT` from your terminal** for the programs in a worktree.
+
+### v0.5, 4: advice from history
+
+- **The advice is one line before the question "Start the race?".** It uses the same history file as `twinpatch stats`.
+- **The limit of 10 counts for each agent.** If one of the two agents has fewer than 10 races in this project, the line says "only a hint".
+- **A race in which you kept nothing counts as a race without a winner.** So the wins together can be fewer than the races.
+- **If twinpatch cannot read the history, you see a warning, and the race can still start.**
 
 ## Open problems
 
