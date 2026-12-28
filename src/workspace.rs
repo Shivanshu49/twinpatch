@@ -698,7 +698,7 @@ async fn clean_demos(report: &mut Vec<String>) -> Result<(), String> {
         if real.parent() != Some(&temp) {
             continue;
         }
-        if process::is_twinpatch(owner).await? {
+        if process::is_twinpatch(owner).await? || process::is_demo_open(owner).await? {
             report.push(format!("{name}: still in use, so it stays"));
             continue;
         }

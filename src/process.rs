@@ -172,6 +172,28 @@ pub async fn is_twinpatch(process: u32) -> Result<bool, String> {
     Ok(command.contains("twinpatch"))
 }
 
+/// True if the inner race of a demo still runs. It can outlive the outer program for a moment,
+/// because it stops its agents and deletes its files first.
+pub async fn is_demo_open(owner: u32) -> Result<bool, String> {
+    let list = ps(&["-A", "-o", "stat=,args="]).await?;
+    Ok(has_demo_inside(&list, owner))
+}
+
+/// True if `ps` output (`stat=,args=`) has a live `demo --inside --parent <owner>` process.
+fn has_demo_inside(ps_output: &str, owner: u32) -> bool {
+    let owner = owner.to_string();
+    ps_output.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some((state, args)) = words.split_first() else {
+            return false;
+        };
+        !state.starts_with('Z')
+            && args
+                .windows(4)
+                .any(|part| part == ["demo", "--inside", "--parent", owner.as_str()])
+    })
+}
+
 /// Stops everything that belongs to a run and is still open.
 pub async fn stop_run(id: &str) -> Result<(), String> {
     let list = ps(&["-A", "-o", "pgid=,args="]).await?;
@@ -225,4 +247,28 @@ fn guard_groups(ps_output: &str, id: &str) -> Vec<u32> {
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_demo_inside;
+
+    #[test]
+    fn has_demo_inside_matches_only_live_exact_parent_pid() {
+        let output = "\
+S /usr/local/bin/twinpatch demo --inside --parent 123\n\
+S+ /tmp/my folder/twinpatch demo --inside --parent 456 --plain\n\
+S /usr/local/bin/twinpatch demo --inside --parent 1234\n\
+Z /usr/local/bin/twinpatch demo --inside --parent 789\n\
+Z+ /usr/local/bin/twinpatch demo --inside --parent 789 --plain\n";
+        assert!(has_demo_inside(output, 123));
+        assert!(has_demo_inside(output, 456));
+        assert!(has_demo_inside(output, 1234));
+        assert!(!has_demo_inside(output, 12));
+        assert!(!has_demo_inside(output, 789));
+        assert!(!has_demo_inside(
+            "S /usr/local/bin/twinpatch demo --inside --parent 1234 --plain\n",
+            123
+        ));
+    }
 }
