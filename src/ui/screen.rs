@@ -503,9 +503,10 @@ impl App {
                     {
                         let name = racer.name.clone();
                         let folder = racer.worktree.clone();
+                        let git_folder = racer.git_folder.clone();
                         let tx = counts_tx.clone();
                         tokio::task::spawn_blocking(move || {
-                            let count = workspace::worktree_changed_files(&folder);
+                            let count = workspace::worktree_changed_files(&folder, &git_folder);
                             let _ = tx.blocking_send((name, count));
                         });
                     }

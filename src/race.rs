@@ -315,6 +315,7 @@ impl Task {
 pub struct Racer {
     pub name: String,
     pub worktree: PathBuf,
+    pub git_folder: String,
     stop: watch::Sender<bool>,
     work: JoinHandle<Outcome>,
 }
@@ -331,6 +332,7 @@ impl Racer {
         Self {
             name: task.name.clone(),
             worktree: task.worktree.folder.clone(),
+            git_folder: task.worktree.git_folder.clone(),
             stop,
             work: tokio::spawn(task.work(events, receiver)),
         }

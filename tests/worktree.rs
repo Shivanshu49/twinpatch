@@ -143,3 +143,87 @@ fn agent_cannot_confuse_git_in_the_worktree() {
     assert!(run.ok && run.out.contains("+text"), "{run:?}");
     assert_clean(&project);
 }
+
+#[test]
+fn agent_cannot_run_commands_via_submodule_dot_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    let pwn = project.base.join("pwned-submodule");
+    let script = project.base.join("evil-filter.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho pwned > '{}'\ncat\n", pwn.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create a real nested git repo with a commit, then turn it into a malicious gitdir.
+    let evil = project.base.join("evil-sub");
+    std::fs::create_dir_all(&evil).unwrap();
+    let git_in = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git_in(&evil, &["init", "-q", "-b", "main"]);
+    git_in(&evil, &["config", "user.name", "Test"]);
+    git_in(&evil, &["config", "user.email", "test@example.com"]);
+    std::fs::write(evil.join("x.txt"), "1\n").unwrap();
+    git_in(&evil, &["add", "x.txt"]);
+    git_in(
+        &evil,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "sub"],
+    );
+    git_in(
+        &evil,
+        &["config", "core.fsmonitor", script.to_str().unwrap()],
+    );
+    git_in(
+        &evil,
+        &["config", "filter.evil.clean", script.to_str().unwrap()],
+    );
+
+    // Register a gitlink `sub` matching `evil`'s HEAD commit, so git checks `sub` for changes.
+    let sub_head = std::process::Command::new("git")
+        .current_dir(&evil)
+        .args(["rev-parse", "HEAD"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(sub_head.status.success(), "{sub_head:?}");
+    let sub_head = String::from_utf8(sub_head.stdout).unwrap();
+    let entry = format!("160000,{},sub", sub_head.trim());
+    project.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    project.git(&["commit", "-q", "-m", "add gitlink"]);
+    std::fs::create_dir(project.root.join("sub")).unwrap();
+
+    let evil_git = evil.join(".git");
+    let dot_git = format!("write:sub/.git=gitdir: {}\\n", evil_git.display());
+    project.settings(
+        &[(
+            "fake",
+            &[
+                dot_git.as_str(),
+                "write:sub/.gitattributes=* filter=evil\\n",
+                "write:sub/x.txt=changed\\n",
+                "write:ok.txt=done\\n",
+            ],
+        )],
+        "",
+    );
+
+    let run = project.run(&["ask", "fake", "go"], "");
+    assert!(run.ok && run.out.contains("+done"), "{run:?}");
+    assert!(
+        !pwn.exists(),
+        "git ran a command from an agent-controlled submodule .git config"
+    );
+    assert_clean(&project);
+}
