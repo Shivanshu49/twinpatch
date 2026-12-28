@@ -802,6 +802,12 @@ impl App {
             self.at_once = true;
             return Action::Quit;
         }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Action::Nothing;
+        }
         // Any key skips the finish reveal and does nothing else, so it cannot apply by mistake.
         if self.is_revealing() {
             self.reveal_step = self.target_reveal_step();
@@ -845,7 +851,13 @@ impl App {
             KeyCode::Char('c') if self.decision.is_empty() => {
                 self.message = "The agents are not finished yet.".into();
             }
-            KeyCode::Char('c') if decision_open => self.page = None,
+            KeyCode::Char('c') if decision_open => {
+                self.page = None;
+                self.finish_open = false;
+            }
+            KeyCode::Char('c') if self.page.is_none() && self.finish_open => {
+                self.finish_open = false;
+            }
             KeyCode::Char('c') => self.page = Some(Page::new(DECISION, &self.decision)),
             KeyCode::Char('t') if !self.allow_apply => {}
             KeyCode::Char('t') if self.cross.is_empty() => {
@@ -858,6 +870,12 @@ impl App {
                 if self.page.take().is_none() {
                     if self.finish_open {
                         self.finish_open = false;
+                    } else if self.allow_apply
+                        && everyone_finished
+                        && self.panels.len() > 1
+                        && !self.decision.is_empty()
+                    {
+                        self.finish_open = true;
                     } else if !self.allow_apply && everyone_finished {
                         return Action::Quit;
                     }
@@ -1134,6 +1152,13 @@ impl App {
 
         if step >= 1 {
             lines.push(Line::from("  Own check").bold());
+            let name_width = self
+                .panels
+                .iter()
+                .map(|panel| Span::from(panel.name.as_str()).width())
+                .max()
+                .unwrap_or(8)
+                .clamp(8, 18);
             for (index, panel) in self.panels.iter().enumerate() {
                 if step < index + 1 {
                     break;
@@ -1155,15 +1180,19 @@ impl App {
                         }
                         (None, None) => ("no check set", false, String::new()),
                     };
-                    let detail = truncate_cols(&detail, width.saturating_sub(24));
+                    let detail = truncate_cols(&detail, width.saturating_sub(name_width + 18));
                     let word_style = if failed {
                         Style::new().add_modifier(Modifier::BOLD)
                     } else {
                         Style::new()
                     };
+                    let name_label = truncate_cols(&panel.name, name_width);
                     lines.push(Line::from(vec![
                         Span::from("    "),
-                        Span::styled(format!("{:<10}", panel.name), self.theme.agent_style(index)),
+                        Span::styled(
+                            format!("{name_label:<name_width$}  "),
+                            self.theme.agent_style(index),
+                        ),
                         Span::styled(format!("{word:<14}"), word_style),
                         Span::from(detail),
                     ]));
@@ -1186,25 +1215,23 @@ impl App {
             lines.push(Line::from(""));
             let a = &self.panels[0].name;
             let b = &self.panels[1].name;
+            let col0_header = truncate_cols(&format!("on {a}"), 17);
+            let col1_header = truncate_cols(&format!("on {b}"), width.saturating_sub(36));
             lines.push(Line::from(vec![
                 Span::from(format!("  {:<18}", "Cross-tests")).bold(),
-                Span::styled(
-                    format!("{:<18}", format!("on {a}")),
-                    self.theme.agent_style(0),
-                ),
-                Span::styled(format!("on {b}"), self.theme.agent_style(1)),
+                Span::styled(format!("{col0_header:<17} "), self.theme.agent_style(0)),
+                Span::styled(col1_header, self.theme.agent_style(1)),
             ]));
             for (row_idx, writer) in [a, b].iter().enumerate() {
                 let base_step = 3 + row_idx * 2;
                 if step < base_step {
                     break;
                 }
+                let short_writer = truncate_cols(writer, 9);
+                let row_label = format!("{short_writer} tests");
                 let mut row_spans = vec![
                     Span::from("    "),
-                    Span::styled(
-                        format!("{:<16}", format!("{writer} tests")),
-                        self.theme.agent_style(row_idx),
-                    ),
+                    Span::styled(format!("{row_label:<15} "), self.theme.agent_style(row_idx)),
                 ];
                 for col_idx in 0..2 {
                     let cell_step = base_step + col_idx;
@@ -1227,7 +1254,8 @@ impl App {
                             format!("{}  {}", cell.result, cell.detail)
                         };
                         let text = if col_idx == 0 {
-                            format!("{:<18}", truncate_cols(&text, 16))
+                            let short = truncate_cols(&text, 17);
+                            format!("{short:<17} ")
                         } else {
                             truncate_cols(&text, width.saturating_sub(36))
                         };
@@ -1254,16 +1282,18 @@ impl App {
                 let focused = &self.panels[self.focus];
                 if focused.has_changes() {
                     format!(
-                        "  Pick a result. Your branch changes only when you press a (a: apply {}).",
+                        "Pick a result. Your branch changes only when you press a (a: apply {}).",
                         focused.name
                     )
                 } else {
-                    "  Pick a result. Press Tab to select an agent with changes.".into()
+                    "Pick a result. Press Tab to select an agent with changes.".into()
                 }
             } else {
-                "  Nothing to apply. Press q to quit.".into()
+                "Nothing to apply. Press q to quit.".into()
             };
-            lines.push(Line::from(prompt));
+            for part in wrap(&prompt, width) {
+                lines.push(Line::from(format!("  {part}")));
+            }
         }
 
         let height = usize::from(area.height);
@@ -1618,12 +1648,10 @@ mod tests {
         for part in [
             "add pagination",
             "[-_-]",
-            "claude",
-            "working",
+            "claude: working",
             "3 files",
             "(o_o)",
-            "codex",
-            "starting",
+            "codex: starting",
             "I look at the orders module.",
             "> Edit orders.ts",
             "q quit",
@@ -1837,7 +1865,146 @@ mod tests {
         press(&mut app, KeyCode::Char('c'));
         assert!(screen(&mut app, 80, 24).contains("Tests   newer"));
         press(&mut app, KeyCode::Char('c'));
+        assert!(!screen(&mut app, 80, 24).contains("Tests   newer"));
+    }
+
+    #[test]
+    fn the_decision_opens_first_at_80x24_with_motion_on() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.message.contains("not finished"), "{}", app.message);
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", false));
+
+        app.decided("Tests   claude pass, codex fail (2)\nRisk    CI: a.yml");
+        assert!(app.is_revealing());
+        // Reveal finishes within 2 seconds; after that every decision check matches.
+        app.on_tick(Instant::now() + Duration::from_secs(2));
+        assert!(!app.is_revealing());
+        let text = screen(&mut app, 80, 24);
+        for part in ["What is different", "codex fail (2)", "CI: a.yml"] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        assert!(!text.contains("+new from"));
+        assert!(text.contains("a: apply claude"), "{text}");
+        press(&mut app, KeyCode::Tab);
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("What is different") && text.contains("a: apply codex"));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Apply(1));
+
+        app.decided("Tests   new");
+        assert!(screen(&mut app, 80, 24).contains("Tests   new"));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(screen(&mut app, 80, 24).contains("+new from codex"));
+        app.decided("Tests   newer");
+        assert!(screen(&mut app, 80, 24).contains("+new from codex"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(screen(&mut app, 80, 24).contains("Tests   newer"));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!screen(&mut app, 80, 24).contains("Tests   newer"));
+    }
+
+    #[test]
+    fn esc_switches_between_finish_view_and_logs() {
+        let mut app = app_with(
+            Theme {
+                motion: false,
+                ..Theme::default()
+            },
+            &["claude", "codex"],
+            true,
+        );
+        app.event("claude", Event::Text("I worked on a.".into()));
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", false));
+        app.decided("Tests   claude pass, codex fail (2)");
         assert!(screen(&mut app, 80, 24).contains("Own check"));
+
+        // First Esc switches from finish view to agent logs.
+        press(&mut app, KeyCode::Esc);
+        let logs = screen(&mut app, 80, 24);
+        assert!(
+            logs.contains("I worked on a.") && !logs.contains("Own check"),
+            "{logs}"
+        );
+
+        // Second Esc switches back from logs to the finish view.
+        press(&mut app, KeyCode::Esc);
+        let back = screen(&mut app, 80, 24);
+        assert!(
+            back.contains("Own check") && back.contains("What is different"),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn long_agent_names_do_not_merge_or_clip_at_80x24() {
+        let mut app = app_with(
+            Theme {
+                motion: false,
+                ..Theme::default()
+            },
+            &["claude-sonnet", "codex-preview"],
+            true,
+        );
+        app.finished(outcome("claude-sonnet", true));
+        app.finished(outcome("codex-preview", true));
+        let cells = vec![
+            CrossCell {
+                tests: 0,
+                code: 0,
+                result: "pass".into(),
+                failed: false,
+                detail: String::new(),
+            },
+            CrossCell {
+                tests: 0,
+                code: 1,
+                result: "fail".into(),
+                failed: true,
+                detail: "limit zero".into(),
+            },
+            CrossCell {
+                tests: 1,
+                code: 0,
+                result: "pass".into(),
+                failed: false,
+                detail: String::new(),
+            },
+            CrossCell {
+                tests: 1,
+                code: 1,
+                result: "pass".into(),
+                failed: false,
+                detail: String::new(),
+            },
+        ];
+        app.crossed_cells("table", cells, false, true);
+        app.decided("Tests   both pass");
+        let text = screen(&mut app, 80, 24);
+        assert!(!text.contains("claude-sonnetpass"), "{text}");
+        assert!(!text.contains("codex-previewpass"), "{text}");
+        assert!(text.contains("claude-sonnet  pass"), "{text}");
+        assert!(
+            text.contains("(a: apply") && text.contains("claude-sonnet)."),
+            "{text}"
+        );
+        assert!(!text.contains("testspass"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_modifiers_do_not_apply_or_approve() {
+        let mut app = app();
+        let mut reply = ask(&mut app, "claude", "Run npm install");
+        screen(&mut app, 80, 24);
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.key(ctrl_y), Action::Nothing);
+        assert!(reply.try_recv().is_err());
+
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", true));
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(app.key(ctrl_a), Action::Nothing);
     }
 
     #[test]
@@ -1979,6 +2146,32 @@ mod tests {
     }
 
     #[test]
+    fn says_if_there_is_nothing_to_apply_at_80x24_with_motion_on() {
+        let mut app = app();
+        app.finished(Outcome::new("claude".into()));
+        app.finished(Outcome::new("codex".into()));
+        app.decided("Tests   claude no result, codex no result");
+        assert!(app.is_revealing());
+        app.on_tick(Instant::now() + Duration::from_secs(2));
+        for cross_tests_finished in [false, true] {
+            app.crossed("not comparable", cross_tests_finished);
+            let text = screen(&mut app, 80, 24);
+            assert!(
+                text.contains("Nothing to apply. Press q to quit."),
+                "{text}"
+            );
+            assert!(!text.contains("apply one"), "{text}");
+            assert!(!text.contains("a: apply"), "{text}");
+        }
+        app.finished(outcome("codex", true));
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("apply one (a)"), "{text}");
+        assert!(!text.contains("a: apply"), "{text}");
+        press(&mut app, KeyCode::Tab);
+        assert!(screen(&mut app, 80, 24).contains("a: apply codex"));
+    }
+
+    #[test]
     fn the_last_line_has_only_the_useful_keys() {
         let mut app = app();
         let last_line = |app: &mut App| {
@@ -2033,6 +2226,44 @@ mod tests {
         app.finished(outcome("claude", true));
         app.finished(outcome("codex", true));
         app.decided("Tests   pass");
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Nothing);
+        press(&mut app, KeyCode::Char('?'));
+        assert!(screen(&mut app, 80, 24).contains("What is different"));
+
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(screen(&mut app, 80, 24).contains("Press q again to quit"));
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn the_help_page_covers_everything_and_blocks_other_keys_with_motion_on() {
+        let mut app = app();
+        let mut reply = ask(&mut app, "claude", "Run npm install");
+        screen(&mut app, 80, 24);
+        press(&mut app, KeyCode::Char('?'));
+        let text = screen(&mut app, 80, 24);
+        for part in ["All keys", "cross-tests", "q, then q", "Esc close"] {
+            assert!(text.contains(part), "{part} is not in\n{text}");
+        }
+        assert!(!text.contains("Run npm install"));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(reply.try_recv().is_err());
+        press(&mut app, KeyCode::Esc);
+        assert!(screen(&mut app, 80, 24).contains("Run npm install"));
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(reply.try_recv(), Ok(true));
+
+        app.finished(outcome("claude", true));
+        app.finished(outcome("codex", true));
+        app.decided("Tests   pass");
+        // First key during reveal skips the reveal and does not open help or apply.
+        assert_eq!(press(&mut app, KeyCode::Char('?')), Action::Nothing);
+        assert!(!app.is_revealing());
+        assert!(!screen(&mut app, 80, 24).contains("All keys"));
+
+        // Now `?` opens help and blocks `a`.
         press(&mut app, KeyCode::Char('?'));
         assert_eq!(press(&mut app, KeyCode::Char('a')), Action::Nothing);
         press(&mut app, KeyCode::Char('?'));

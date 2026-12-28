@@ -254,7 +254,7 @@ fn summary_from(
         .max()
         .unwrap_or(0);
     let mut parts = vec![who];
-    if let Some(prompt) = &last.prompt {
+    if load_prompts && let Some(prompt) = &last.prompt {
         let short = shorten(prompt, 24);
         if !short.is_empty() {
             parts.push(short);
@@ -498,11 +498,11 @@ mod tests {
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
-        // With load_prompts = false, prompts stay empty, and a broken line gives a warning.
+        // With load_prompts = false, prompts stay empty and are not shown in last_race.
         let summary = summary_from(&path, project, &["claude", "codex"], false, now).unwrap();
         assert_eq!(
             summary.last_race.as_deref(),
-            Some("codex won   add pagination now   1m 40s   just now")
+            Some("codex won   1m 40s   just now")
         );
         assert_eq!(
             summary.score.as_deref(),
@@ -517,8 +517,12 @@ mod tests {
                 .is_some_and(|w| w.contains("1 line"))
         );
 
-        // With load_prompts = true, prompts of this project are returned in order.
+        // With load_prompts = true, prompts of this project are returned and shown in last_race.
         let with_prompts = summary_from(&path, project, &["claude", "codex"], true, now).unwrap();
+        assert_eq!(
+            with_prompts.last_race.as_deref(),
+            Some("codex won   add pagination now   1m 40s   just now")
+        );
         assert_eq!(with_prompts.prompts, ["first task", "add pagination now"]);
 
         // stats_from returns the table text and the warning without printing.

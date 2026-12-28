@@ -371,6 +371,12 @@ impl Home {
     }
 
     fn full_config_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('e') => {
                 self.view = View::FirstStart { scroll: 0 };
@@ -617,6 +623,12 @@ impl Home {
     }
 
     fn agents_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         let len = self.context.all_agents.len();
         if len < 2 {
             self.view = View::Prompt;
@@ -668,6 +680,12 @@ impl Home {
     }
 
     fn setup_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.view = View::Prompt;
@@ -688,6 +706,12 @@ impl Home {
     }
 
     fn stats_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.view = View::Prompt;
@@ -741,6 +765,8 @@ impl Home {
                     self.ask_agent = Some(default_idx);
                 } else {
                     self.ask_agent = Some(default_idx);
+                    self.input = arg.clone();
+                    self.cursor = self.input.chars().count();
                     self.view = View::AskSummary {
                         agent_index: default_idx,
                         prompt: arg,
@@ -2159,5 +2185,32 @@ mod tests {
             ),
             HomeAction::Race("Add pagination".into())
         );
+    }
+
+    #[test]
+    fn esc_from_ask_summary_keeps_prompt_for_editing() {
+        let mut home = Home::new(sample_context(), Vec::new());
+        let t0 = Instant::now();
+        type_text(&mut home, "/ask Explain orders");
+        assert_eq!(press_at(&mut home, KeyCode::Enter, t0), HomeAction::Nothing);
+        assert!(render(&mut home, 80, 24).contains("Before ask starts"));
+
+        press(&mut home, KeyCode::Esc);
+        let text = render(&mut home, 80, 24);
+        assert!(
+            text.contains("ask claude > Explain orders"),
+            "prompt lost on Esc:\n{text}"
+        );
+    }
+
+    #[test]
+    fn ctrl_modifiers_do_not_trigger_page_actions() {
+        let mut missing = sample_context();
+        missing.suggested_config = Some("[project]\n".into());
+        let mut home = Home::new(missing, Vec::new());
+        type_text(&mut home, "/setup");
+        press(&mut home, KeyCode::Enter);
+        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(home.key(ctrl_w), HomeAction::Nothing);
     }
 }
