@@ -51,6 +51,9 @@ enum Command {
         /// Internal: the race of the demo, in its temporary project
         #[arg(long, hide = true)]
         inside: bool,
+        /// Internal: stop if this parent process ends
+        #[arg(long, hide = true)]
+        parent: Option<u32>,
     },
     /// Internal: one of the two fake agents of the demo
     #[command(hide = true)]
@@ -114,13 +117,20 @@ async fn main() -> ExitCode {
         Some(Command::Demo {
             plain,
             inside: false,
-        }) => match start_demo(plain).await {
+            parent,
+        }) => match start_demo(plain, parent).await {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
-        Some(Command::Demo { plain, .. }) => race(demo::TASK, plain, true, true, None, None)
-            .await
-            .map(drop),
+        Some(Command::Demo { plain, parent, .. }) => {
+            let stop = stop_on_signal_or_parent(parent);
+            match stop {
+                Ok(stop) => race(demo::TASK, plain, true, true, None, stop, None)
+                    .await
+                    .map(drop),
+                Err(error) => Err(error),
+            }
+        }
         Some(Command::DemoAgent { name }) => demo::agent(&name).await,
         Some(Command::Init) => init(),
         Some(Command::Doctor) => doctor(),
@@ -128,9 +138,12 @@ async fn main() -> ExitCode {
             task,
             plain,
             no_cross,
-        }) => race(&task, plain, !no_cross, false, None, None)
-            .await
-            .map(drop),
+        }) => match stop_on_signal() {
+            Ok(stop) => race(&task, plain, !no_cross, false, None, stop, None)
+                .await
+                .map(drop),
+            Err(error) => Err(error),
+        },
         Some(Command::Review { task }) => review(&task).await,
         Some(Command::Team { goal }) => team(&goal).await,
         Some(Command::Stats { project }) => stats(project),
@@ -160,9 +173,10 @@ async fn start_session() -> Result<(), String> {
 async fn session() -> Result<(), String> {
     let stop = stop_on_signal()?;
     let mut session_agents: Option<[String; 2]> = None;
-    let (context, prompts, warning) = build_context(session_agents.as_ref());
-    let mut home = Home::new(context, prompts);
-    if let Some(warning) = warning {
+    let loaded = build_context(session_agents.as_ref());
+    let mut reviewed = loaded.reviewed;
+    let mut home = Home::new(loaded.home, loaded.prompts);
+    if let Some(warning) = loaded.warning {
         home.set_result(format!("warning: {warning}"));
     }
     let mut window = Window::open()?;
@@ -178,16 +192,18 @@ async fn session() -> Result<(), String> {
                     config::FILE
                 );
                 session_agents = Some(pair);
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 home.set_result(message);
             }
             HomeAction::WriteConfig => {
                 let result = current_folder()
                     .and_then(|folder| Project::find(&folder))
                     .and_then(|project| config::create(&project.root));
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 match result {
                     Ok(()) => {
                         home.leave_first_start();
@@ -207,8 +223,9 @@ async fn session() -> Result<(), String> {
                     return Ok(());
                 }
                 window = Window::open()?;
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 match demo_result {
                     Ok(true) => home.set_result(
                         "The demo finished. Your project and your statistics did not change.",
@@ -218,33 +235,66 @@ async fn session() -> Result<(), String> {
                 }
             }
             HomeAction::Ask { agent, prompt } => {
-                match ask_in_window(&mut window, &agent, &prompt, &stop).await {
+                let Some(saved) = reviewed.as_ref().filter(|saved| saved.matches_disk()) else {
+                    let loaded = build_context(session_agents.as_ref());
+                    reviewed = loaded.reviewed;
+                    home.update_context(loaded.home);
+                    home.reopen_ask_summary(
+                        &agent,
+                        prompt,
+                        format!(
+                            "{} changed. Check the new settings, then press r again.",
+                            config::FILE
+                        ),
+                        std::time::Instant::now(),
+                    );
+                    continue;
+                };
+                match ask_in_window(&mut window, &agent, &prompt, saved.config.clone(), &stop).await
+                {
                     Ok(SessionRace { line, quit, .. }) => {
                         if quit || *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(line);
                     }
                     Err(error) => {
                         if *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(format!("Ask failed: {error}"));
                     }
                 }
             }
             HomeAction::Race(prompt) => {
+                let Some(saved) = reviewed.as_ref().filter(|saved| saved.matches_disk()) else {
+                    let loaded = build_context(session_agents.as_ref());
+                    reviewed = loaded.reviewed;
+                    home.update_context(loaded.home);
+                    home.reopen_race_summary(
+                        prompt,
+                        format!(
+                            "{} changed. Check the new settings, then press r again.",
+                            config::FILE
+                        ),
+                        std::time::Instant::now(),
+                    );
+                    continue;
+                };
                 match race(
                     &prompt,
                     false,
                     true,
                     false,
-                    Some((&mut window, stop.clone())),
-                    session_agents.as_ref(),
+                    Some(&mut window),
+                    stop.clone(),
+                    Some(saved.config.clone()),
                 )
                 .await
                 {
@@ -252,8 +302,9 @@ async fn session() -> Result<(), String> {
                         if result.quit || *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         if let Some((index, name)) = result.applied {
                             home.set_chosen_result(index, &name, result.note.as_deref());
                         } else {
@@ -264,8 +315,9 @@ async fn session() -> Result<(), String> {
                         if *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(format!("Race failed: {error}"));
                     }
                 }
@@ -274,14 +326,15 @@ async fn session() -> Result<(), String> {
     }
 }
 
-/// Runs `/ask` inside the open terminal window. Nothing changes in the user's project.
+/// Runs `/ask` inside the open terminal window using the exact reviewed settings.
 async fn ask_in_window(
     window: &mut Window,
     name: &str,
     prompt: &str,
+    config: Config,
     stop: &Stop,
 ) -> Result<SessionRace, String> {
-    let (project, config) = open_project()?;
+    let project = Project::find(&current_folder()?)?;
     config.agent(name)?;
     project.check_clean()?;
     let theme = Theme::from_screen(&config.screen);
@@ -327,8 +380,9 @@ async fn ask_in_window(
 /// Starts `twinpatch demo` as a child process with an argument list, never a shell.
 async fn run_demo_child(stop: &Stop) -> Result<bool, String> {
     let program = process::this_program()?;
+    let parent = std::process::id().to_string();
     let mut child = tokio::process::Command::new(program)
-        .arg("demo")
+        .args(["demo", "--parent", &parent])
         .spawn()
         .map_err(|error| format!("cannot start the demo: {error}"))?;
     let status = tokio::select! {
@@ -344,10 +398,37 @@ async fn run_demo_child(stop: &Stop) -> Result<bool, String> {
     Ok(status.success())
 }
 
+/// Exact settings shown on the summary, plus the raw `twinpatch.toml` text they came from.
+struct ReviewedConfig {
+    root: PathBuf,
+    raw: Option<String>,
+    config: Config,
+}
+
+impl ReviewedConfig {
+    /// True if `twinpatch.toml` on disk is still byte-for-byte identical to the reviewed version.
+    fn matches_disk(&self) -> bool {
+        Config::read_raw(&self.root).is_ok_and(|raw| raw == self.raw)
+    }
+}
+
+struct SessionContext {
+    home: HomeContext,
+    prompts: Vec<String>,
+    warning: Option<String>,
+    reviewed: Option<ReviewedConfig>,
+}
+
 /// Reads project, branch, settings, computer checks and history for the home screen.
-fn build_context(
+fn build_context(session_agents: Option<&[String; 2]>) -> SessionContext {
+    let folder = current_folder().ok();
+    build_context_in(folder.as_deref(), session_agents)
+}
+
+fn build_context_in(
+    folder: Option<&std::path::Path>,
     session_agents: Option<&[String; 2]>,
-) -> (HomeContext, Vec<String>, Option<String>) {
+) -> SessionContext {
     let (mut stats_all, mut warning) = match store::stats(None) {
         Ok((text, warn)) => (text, warn),
         Err(error) => (format!("Cannot read history: {error}\n"), None),
@@ -355,7 +436,7 @@ fn build_context(
     if let Some(warn) = &warning {
         stats_all = format!("warning: {warn}\n\n{stats_all}");
     }
-    let Ok(project) = current_folder().and_then(|folder| Project::find(&folder)) else {
+    let Some(project) = folder.and_then(|folder| Project::find(folder).ok()) else {
         let defaults = Config::default();
         let (doctor_text, _) = doctor_lines(None, &defaults);
         let context = HomeContext {
@@ -373,7 +454,12 @@ fn build_context(
             setup_report: doctor_text.join("\n"),
             ..HomeContext::default()
         };
-        return (context, Vec::new(), warning);
+        return SessionContext {
+            home: context,
+            prompts: Vec::new(),
+            warning,
+            reviewed: None,
+        };
     };
 
     let name = project.name();
@@ -416,14 +502,15 @@ fn build_context(
     let mut prompts = Vec::new();
     let setup_report;
     let mut computer_lines = Vec::new();
+    let mut reviewed = None;
 
-    match Config::load(&project.root) {
+    match Config::load_with_raw(&project.root) {
         Err(error) => {
             notice = Some(format!("Settings error: {}", agent::one_line(&error)));
             blocked = Some(format!("Fix {}: {}", config::FILE, agent::one_line(&error)));
             setup_report = format!("Settings error in {}:\n  {error}\n", config::FILE);
         }
-        Ok(mut config) => {
+        Ok((mut config, raw)) => {
             if let Some(pair) = session_agents
                 && config.agent(&pair[0]).is_ok()
                 && config.agent(&pair[1]).is_ok()
@@ -481,6 +568,11 @@ fn build_context(
                     }
                 }
             }
+            reviewed = Some(ReviewedConfig {
+                root: project.root.clone(),
+                raw,
+                config,
+            });
         }
     }
 
@@ -503,7 +595,12 @@ fn build_context(
         suggested_preview,
         needs_first_start: !has_config,
     };
-    (context, prompts, warning)
+    SessionContext {
+        home: context,
+        prompts,
+        warning,
+        reviewed,
+    }
 }
 
 fn short_config_preview(full: &str) -> Vec<String> {
@@ -682,8 +779,8 @@ fn find_program(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn start_demo(plain: bool) -> Result<ExitCode, String> {
-    demo::run(plain, stop_on_signal()?).await
+async fn start_demo(plain: bool, parent: Option<u32>) -> Result<ExitCode, String> {
+    demo::run(plain, stop_on_signal_or_parent(parent)?).await
 }
 
 #[derive(Default)]
@@ -699,15 +796,17 @@ async fn race(
     plain: bool,
     cross_tests: bool,
     demo: bool,
-    session: Option<(&mut Window, Stop)>,
-    override_agents: Option<&[String; 2]>,
+    session_window: Option<&mut Window>,
+    stop: Stop,
+    reviewed_config: Option<Config>,
 ) -> Result<SessionRace, String> {
-    let (project, mut config) = open_project()?;
-    if demo {
-        config = demo::settings()?;
-    } else if let Some(pair) = override_agents {
-        config.race.agents = pair.to_vec();
-    }
+    let (project, config) = if demo {
+        (Project::find(&current_folder()?)?, demo::settings()?)
+    } else if let Some(config) = reviewed_config {
+        (Project::find(&current_folder()?)?, config)
+    } else {
+        open_project()?
+    };
     let theme = Theme::from_screen(&config.screen);
     let names = config.racers()?;
     project.check_clean()?;
@@ -715,10 +814,6 @@ async fn race(
     let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut screen = Plain::default();
     screen.demo = demo;
-    let (stop, session_window) = match session {
-        Some((window, stop)) => (stop, Some(window)),
-        None => (stop_on_signal()?, None),
-    };
     let mut window = None;
     if session_window.is_none() {
         if demo && is_terminal && !plain {
@@ -1071,6 +1166,11 @@ fn current_folder() -> Result<PathBuf, String> {
 /// Listens for Ctrl+C, a normal kill and a closed terminal.
 /// Without this, twinpatch would end at once and could not stop the agents.
 fn stop_on_signal() -> Result<Stop, String> {
+    stop_on_signal_or_parent(None)
+}
+
+/// Same as `stop_on_signal`, and also stops if the parent process with ID `parent` dies.
+fn stop_on_signal_or_parent(parent: Option<u32>) -> Result<Stop, String> {
     let (sender, stop) = watch::channel(false);
     for kind in [
         SignalKind::interrupt(),
@@ -1085,5 +1185,82 @@ fn stop_on_signal() -> Result<Stop, String> {
             let _ = sender.send(true);
         });
     }
+    if let Some(parent) = parent {
+        tokio::spawn(async move {
+            while std::os::unix::process::parent_id() == parent {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let _ = sender.send(true);
+        });
+    }
     Ok(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn reviewed_config_detects_changed_file_and_keeps_exact_settings() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("twinpatch-reviewed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git_in = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git_in(&["init", "-q", "-b", "main"]);
+        git_in(&["config", "user.name", "Test"]);
+        git_in(&["config", "user.email", "test@example.com"]);
+        std::fs::write(
+            root.join(config::FILE),
+            "[project]\ncheck = \"echo OLD_CHECK\"\n",
+        )
+        .unwrap();
+        git_in(&["add", "-A"]);
+        git_in(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let first = build_context_in(Some(&root), None);
+        let reviewed = first.reviewed.unwrap();
+        assert_eq!(
+            reviewed.config.project.check.as_deref(),
+            Some("echo OLD_CHECK")
+        );
+        assert!(reviewed.matches_disk());
+
+        // Edit twinpatch.toml on disk after the summary was built.
+        std::fs::write(
+            root.join(config::FILE),
+            "[project]\ncheck = \"echo NEW_CHECK\"\n",
+        )
+        .unwrap();
+        assert!(!reviewed.matches_disk());
+        // The reviewed snapshot still holds the exact OLD settings and never silently changes.
+        assert_eq!(
+            reviewed.config.project.check.as_deref(),
+            Some("echo OLD_CHECK")
+        );
+
+        // Rebuilding context picks up NEW_CHECK and matches disk again.
+        let second = build_context_in(Some(&root), None);
+        let reviewed2 = second.reviewed.unwrap();
+        assert_eq!(
+            reviewed2.config.project.check.as_deref(),
+            Some("echo NEW_CHECK")
+        );
+        assert!(reviewed2.matches_disk());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

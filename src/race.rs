@@ -315,24 +315,38 @@ impl Task {
 pub struct Racer {
     pub name: String,
     pub worktree: PathBuf,
+    pub git_folder: String,
     stop: watch::Sender<bool>,
-    work: JoinHandle<Outcome>,
+    forward: JoinHandle<()>,
+    work: Option<JoinHandle<Outcome>>,
+}
+
+impl Drop for Racer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.forward.abort();
+        if let Some(work) = self.work.take() {
+            work.abort();
+        }
+    }
 }
 
 impl Racer {
     /// Starts the work. It ends early after `stop_all`, or after a call of `stop`.
     pub fn start(task: Task, events: Events, stop_all: Stop) -> Self {
         let (stop, receiver) = watch::channel(false);
-        let forward = stop.clone();
-        tokio::spawn(async move {
+        let forward_stop = stop.clone();
+        let forward = tokio::spawn(async move {
             agent::stopped(stop_all).await;
-            let _ = forward.send(true);
+            let _ = forward_stop.send(true);
         });
         Self {
             name: task.name.clone(),
             worktree: task.worktree.folder.clone(),
+            git_folder: task.worktree.git_folder.clone(),
             stop,
-            work: tokio::spawn(task.work(events, receiver)),
+            forward,
+            work: Some(tokio::spawn(task.work(events, receiver))),
         }
     }
 
@@ -341,16 +355,57 @@ impl Racer {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.work.is_finished()
+        self.work.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Waits for the result.
-    pub async fn finish(self) -> Outcome {
-        match self.work.await {
+    pub async fn finish(mut self) -> Outcome {
+        let Some(work) = self.work.take() else {
+            return Outcome::new(self.name.clone());
+        };
+        let result = work.await;
+        self.forward.abort();
+        match result {
             Ok(outcome) => outcome,
             // twinpatch never cancels the task, so this is a crash ("panic") in it.
             // Continue the crash here, so that twinpatch stops and cleans up.
             Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_racer_stops_its_task_and_notifies_stop_channel() {
+        let (stop, mut receiver) = watch::channel(false);
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let forward = tokio::spawn(std::future::pending::<()>());
+        let work = tokio::spawn(async move {
+            let _keep = done_tx;
+            std::future::pending::<Outcome>().await
+        });
+        let racer = Racer {
+            name: "a".into(),
+            worktree: PathBuf::new(),
+            git_folder: String::new(),
+            stop,
+            forward,
+            work: Some(work),
+        };
+        drop(racer);
+
+        assert!(
+            *receiver.borrow_and_update(),
+            "dropping Racer did not signal stop"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut done_rx)
+                .await
+                .is_ok(),
+            "dropping Racer did not abort its task"
+        );
     }
 }

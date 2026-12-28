@@ -14,7 +14,7 @@ const CLAUDE: &str = "npx --yes @agentclientprotocol/claude-agent-acp@0.120.1";
 const CODEX: &str = "npx --yes @agentclientprotocol/codex-acp@2.18.0";
 
 // `deny_unknown_fields` turns a spelling mistake in the file into an error.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub project: Project,
@@ -44,7 +44,7 @@ impl Default for Screen {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Project {
     /// Runs once in each new worktree, for example "npm ci".
@@ -57,7 +57,7 @@ pub struct Project {
     check_timeout_minutes: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Race {
     pub agents: Vec<String>,
@@ -66,7 +66,7 @@ pub struct Race {
 }
 
 /// What the history contains. Without these settings, it has only names and numbers.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct History {
     pub save_prompt: bool,
@@ -105,14 +105,14 @@ impl Race {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
     pub command: String,
 }
 
 /// Which agent and model does a part of the team work.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
     pub agent: String,
@@ -131,15 +131,29 @@ impl Role {
 }
 
 impl Config {
+    /// Reads the raw text of `twinpatch.toml` in `folder`, or `None` if the file does not exist.
+    pub fn read_raw(folder: &Path) -> Result<Option<String>, String> {
+        let path = folder.join(FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+        }
+    }
+
+    /// Reads the file in `folder` and returns both the parsed settings and the exact raw text.
+    /// Without a file, it uses the defaults and returns `None` for the raw text.
+    pub fn load_with_raw(folder: &Path) -> Result<(Self, Option<String>), String> {
+        let path = folder.join(FILE);
+        let raw = Self::read_raw(folder)?;
+        let config = Self::parse(raw.as_deref().unwrap_or(""))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok((config, raw))
+    }
+
     /// Reads the file in `folder`. Without a file, it uses the defaults.
     pub fn load(folder: &Path) -> Result<Self, String> {
-        let path = folder.join(FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-        };
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+        Self::load_with_raw(folder).map(|(config, _)| config)
     }
 
     fn parse(text: &str) -> Result<Self, String> {

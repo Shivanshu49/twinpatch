@@ -174,15 +174,55 @@ pub async fn is_twinpatch(process: u32) -> Result<bool, String> {
 
 /// Stops everything that belongs to a run and is still open.
 pub async fn stop_run(id: &str) -> Result<(), String> {
-    for line in ps(&["-A", "-o", "pgid=,args="]).await?.lines() {
+    let list = ps(&["-A", "-o", "pgid=,args="]).await?;
+    for group in guard_groups(&list, id) {
+        signal_group("KILL", group).await;
+    }
+    Ok(())
+}
+
+/// Synchronous version of `stop_run`, for `Drop` cleanup after a crash or early return.
+pub fn stop_run_sync(id: &str) {
+    for _ in 0..20 {
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-ww", "-A", "-o", "pgid=,args="])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let list = String::from_utf8_lossy(&output.stdout);
+        let groups = guard_groups(&list, id);
+        if groups.is_empty() {
+            return;
+        }
+        let targets: Vec<String> = groups
+            .into_iter()
+            .map(|group| format!("-{group}"))
+            .collect();
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--"])
+            .args(&targets)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Finds process group IDs of `twinpatch guard` processes belonging to run `id`.
+fn guard_groups(ps_output: &str, id: &str) -> Vec<u32> {
+    let mut groups = Vec::new();
+    for line in ps_output.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         // This is how `guarded` starts a guard.
         let is_guard = words
             .windows(5)
             .any(|part| matches!(part, ["guard", "--parent", _, "--run", run] if *run == id));
         if let (true, Some(Ok(group))) = (is_guard, words.first().map(|word| word.parse())) {
-            signal_group("KILL", group).await;
+            groups.push(group);
         }
     }
-    Ok(())
+    groups
 }

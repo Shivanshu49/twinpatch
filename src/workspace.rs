@@ -36,8 +36,13 @@ fn git_command(folder: &Path) -> Command {
     }
     command
         .current_dir(folder)
-        // Hooks are programs from the project. They must not run for internal work.
-        .args(["-c", "core.hooksPath=/dev/null"])
+        // Hooks and fsmonitor are programs from config. They must not run for internal work.
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
     command
@@ -88,7 +93,10 @@ impl Project {
     /// Lines from `git status --porcelain` that block a race.
     /// Ignores only a new, untracked `twinpatch.toml` in the project root.
     fn blocking_changes(&self) -> Result<Vec<String>, String> {
-        let changes = git_line(&self.root, &["status", "--porcelain"])?;
+        let changes = git_line(
+            &self.root,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?;
         Ok(changes
             .lines()
             .filter(|line| !line.is_empty() && !is_untracked_root_config(line))
@@ -96,10 +104,21 @@ impl Project {
             .collect())
     }
 
-    /// True if the project root has a new, untracked `twinpatch.toml`.
+    /// True if the project root has an untracked `twinpatch.toml`, even if ignored by git.
     fn has_untracked_config(&self) -> Result<bool, String> {
-        let changes = git_line(&self.root, &["status", "--porcelain"])?;
-        Ok(changes.lines().any(is_untracked_root_config))
+        if self
+            .root
+            .join(crate::config::FILE)
+            .symlink_metadata()
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(git(
+            &self.root,
+            &["ls-files", "--error-unmatch", "--", crate::config::FILE],
+        )
+        .is_err())
     }
 
     /// The folder name of the project, for the top line of the screen.
@@ -142,7 +161,10 @@ impl Project {
         self.check_clean()?;
         let failed = |error| format!("cannot write the changes to a file: {error}");
         if self.has_untracked_config()?
-            && patch.files.iter().any(|file| file == crate::config::FILE)
+            && patch
+                .files
+                .iter()
+                .any(|file| file.eq_ignore_ascii_case(crate::config::FILE))
         {
             let saved = cache_folder()?.join("saved");
             make_folder(&saved, true).map_err(failed)?;
@@ -190,11 +212,26 @@ impl Project {
     }
 }
 
-/// Counts changed and untracked files in a worktree folder, using an argument list.
+/// Counts changed and untracked files in a worktree folder, using its real git folder.
+/// Never reads the `.git` file inside the worktree or any submodule, and takes no optional locks.
 /// Returns 0 if git cannot read the folder right now.
-pub fn worktree_changed_files(folder: &Path) -> usize {
-    git_line(folder, &["status", "--porcelain"])
-        .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+pub fn worktree_changed_files(folder: &Path, git_folder: &str) -> usize {
+    let git_dir = format!("--git-dir={git_folder}");
+    let mut command = git_command(folder);
+    command.env("GIT_OPTIONAL_LOCKS", "0").args([
+        git_dir.as_str(),
+        "--work-tree=.",
+        "status",
+        "--porcelain",
+        "--ignore-submodules=all",
+    ]);
+    output(&mut command)
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .count()
+        })
         .unwrap_or(0)
 }
 
@@ -387,13 +424,16 @@ impl Trial {
     }
 }
 
-/// Runs when a `Run` goes away without `remove`, for example after an error.
+/// Runs when a `Run` goes away without `remove`, for example after an error or a crash.
 impl Drop for Run {
     fn drop(&mut self) {
-        if !self.removed
-            && let Err(error) = self.remove()
-        {
-            eprintln!("warning: cleanup is not complete: {error}");
+        if !self.removed {
+            // Stop any still-running guard process groups before deleting worktrees so an agent
+            // cannot write into a folder while it is being removed.
+            process::stop_run_sync(&self.id);
+            if let Err(error) = self.remove() {
+                eprintln!("warning: cleanup is not complete: {error}");
+            }
         }
     }
 }
@@ -402,7 +442,8 @@ pub struct Worktree {
     pub folder: PathBuf,
     /// A free port for the programs in this worktree.
     pub port: u16,
-    git_folder: String,
+    /// The real git metadata folder of this worktree, captured before any agent starts.
+    pub git_folder: String,
     /// The state of all files before the agent starts, as a git "tree".
     start: String,
 }
@@ -417,9 +458,42 @@ impl Worktree {
 
     /// Saves all current files in git and returns the ID of their "tree".
     fn save(&self) -> Result<String, String> {
-        self.git(&["add", "-A"])?;
+        let submodules = self.active_submodules()?;
+        if submodules.is_empty() {
+            self.git(&["add", "-A"])?;
+        } else {
+            let excludes: Vec<String> = submodules
+                .iter()
+                .map(|path| format!(":(exclude,literal){path}"))
+                .collect();
+            let mut args = vec!["add", "-A", "--", "."];
+            args.extend(excludes.iter().map(String::as_str));
+            self.git(&args)?;
+        }
         let tree = self.git(&["write-tree"])?;
         Ok(String::from_utf8_lossy(&tree).trim().to_string())
+    }
+
+    /// Submodule folders (gitlinks, mode 160000) that still exist as real directories.
+    /// Skipping them in `git add -A` stops git from running `git status` inside a submodule,
+    /// where an agent could have replaced `<sub>/.git` and its config.
+    fn active_submodules(&self) -> Result<Vec<String>, String> {
+        let stage = self.git(&["ls-files", "-z", "--stage"])?;
+        let text = String::from_utf8_lossy(&stage);
+        let mut paths = Vec::new();
+        for entry in text.split('\0') {
+            if let Some((meta, path)) = entry.split_once('\t')
+                && meta.starts_with("160000 ")
+                && self
+                    .folder
+                    .join(path)
+                    .symlink_metadata()
+                    .is_ok_and(|data| data.is_dir())
+            {
+                paths.push(path.to_string());
+            }
+        }
+        Ok(paths)
     }
 
     /// Everything that changed since `mark_start`, including new files.
@@ -559,37 +633,81 @@ pub fn user_folder(variable: &str, usual: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "the variable HOME is not set".into())
 }
 
-/// Removes the runs that are left after a crash, and stops their processes.
-/// Returns one line of text for each run.
+/// Removes the runs and demo folders that are left after a crash, and stops their processes.
+/// Returns one line of text for each removed or active item.
 pub async fn clean() -> Result<Vec<String>, String> {
     let cache = cache_folder()?;
-    let entries = match std::fs::read_dir(&cache) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("cannot read {}: {error}", cache.display())),
-    };
     let mut report = Vec::new();
+    match std::fs::read_dir(&cache) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let Some(id) = entry.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if !is_id(&id) {
+                    continue;
+                }
+                let marker = std::fs::read_to_string(entry.path().join(MARKER)).unwrap_or_default();
+                let owner = marker.lines().next().and_then(|line| line.parse().ok());
+                if let Some(owner) = owner
+                    && process::is_twinpatch(owner).await?
+                {
+                    report.push(format!("{id}: still in use, so it stays"));
+                    continue;
+                }
+                report.push(match delete_lost(&id, &entry.path()).await {
+                    Ok(()) => format!("{id}: removed"),
+                    Err(error) => format!("{id}: {error}"),
+                });
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot read {}: {error}", cache.display())),
+    }
+    clean_demos(&mut report).await?;
+    Ok(report)
+}
+
+async fn clean_demos(report: &mut Vec<String>) -> Result<(), String> {
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return Ok(());
+    };
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
-        let Some(id) = entry.file_name().to_str().map(String::from) else {
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
             continue;
         };
-        if !is_id(&id) {
+        let Some(owner) = name
+            .strip_prefix("twinpatch-demo-")
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let marker = std::fs::read_to_string(entry.path().join(MARKER)).unwrap_or_default();
-        let owner = marker.lines().next().and_then(|line| line.parse().ok());
-        if let Some(owner) = owner
-            && process::is_twinpatch(owner).await?
-        {
-            report.push(format!("{id}: still in use, so it stays"));
+        let path = entry.path();
+        if !path.join(crate::demo::MARKER).is_file() {
             continue;
         }
-        report.push(match delete_lost(&id, &entry.path()).await {
-            Ok(()) => format!("{id}: removed"),
-            Err(error) => format!("{id}: {error}"),
+        let Ok(real) = path.canonicalize() else {
+            continue;
+        };
+        if real.parent() != Some(&temp) {
+            continue;
+        }
+        if process::is_twinpatch(owner).await? {
+            report.push(format!("{name}: still in use, so it stays"));
+            continue;
+        }
+        report.push(match delete_folder(&real) {
+            Ok(()) => format!("{name}: removed"),
+            Err(error) => format!("{name}: cannot delete {}: {error}", real.display()),
         });
     }
-    Ok(report)
+    Ok(())
 }
 
 async fn delete_lost(id: &str, folder: &Path) -> Result<(), String> {
@@ -781,6 +899,100 @@ mod tests {
         assert!(project.check_clean().is_ok());
         std::fs::write(root.join("twinpatch.toml"), "[project]\ncheck = \"true\"\n").unwrap();
         assert!(project.check_clean().is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn worktree_changed_files_ignores_tampered_dot_git_and_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("twinpatch-git-hijack-{}", std::process::id()));
+        let root = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| git(&root, args).unwrap();
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let wt = base.join("wt");
+        run_git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "twinpatch-test-wt",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let git_folder = git_line(&wt, &["rev-parse", "--absolute-git-dir"]).unwrap();
+
+        let pwn = base.join("pwned");
+        let script = base.join("fsmon.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwn.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let evil = base.join("evil-git");
+        std::fs::create_dir_all(evil.join("objects")).unwrap();
+        std::fs::create_dir_all(evil.join("refs")).unwrap();
+        std::fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            evil.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = {}\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+
+        // Simulate an untrusted agent replacing `.git` inside its worktree and creating a file.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", evil.display())).unwrap();
+        std::fs::write(wt.join("changed.txt"), "hello\n").unwrap();
+
+        let count = worktree_changed_files(&wt, &git_folder);
+        assert!(
+            !pwn.exists(),
+            "worktree_changed_files executed core.fsmonitor from tampered .git"
+        );
+        assert_eq!(count, 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn status_show_untracked_files_no_still_blocks_untracked_files() {
+        let base = std::env::temp_dir().join(format!("twinpatch-untracked-{}", std::process::id()));
+        let root = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| git(&root, args).unwrap();
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let project = Project::find(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), "keep me\n").unwrap();
+        assert!(project.check_clean().is_err());
+        assert_eq!(project.changed_files().unwrap(), 1);
+        std::fs::remove_file(root.join("secret.txt")).unwrap();
+
+        // Untracked root twinpatch.toml is still allowed and detected even under showUntrackedFiles=no.
+        std::fs::write(root.join("twinpatch.toml"), "[project]\n").unwrap();
+        assert!(project.check_clean().is_ok());
+        assert!(project.has_untracked_config().unwrap());
 
         std::fs::remove_dir_all(&base).unwrap();
     }

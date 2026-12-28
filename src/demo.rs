@@ -7,7 +7,7 @@
 //! is the other side of the connection: the agent.
 
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -28,6 +28,9 @@ use crate::process;
 use crate::workspace::{GIT_VARIABLES, delete_folder, make_folder};
 
 pub const TASK: &str = "Add a limit to orders.sh";
+
+/// Marker file inside a temporary demo folder so `twinpatch clean` removes only demo folders it made.
+pub const MARKER: &str = "demo.txt";
 
 /// The first page of the demo.
 pub const INTRO: &str = "
@@ -134,6 +137,28 @@ seq 1 5 | awk -v limit="${1:-5}" 'NR <= limit + 0'
     Say("I am finished.\n"),
 ];
 
+/// Removes the temporary demo folder also if `demo::run` panics.
+struct DemoFolder {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl DemoFolder {
+    fn remove(mut self) -> Result<(), String> {
+        self.removed = true;
+        delete_folder(&self.path)
+            .map_err(|error| format!("cannot delete {}: {error}", self.path.display()))
+    }
+}
+
+impl Drop for DemoFolder {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = delete_folder(&self.path);
+        }
+    }
+}
+
 /// Runs the demo in a temporary folder, and deletes the folder at the end.
 pub async fn run(plain: bool, stop: Stop) -> Result<ExitCode, String> {
     let temporary = std::env::temp_dir();
@@ -144,9 +169,15 @@ pub async fn run(plain: bool, stop: Stop) -> Result<ExitCode, String> {
     // This fails if the folder is already there. So twinpatch deletes only what it made itself.
     make_folder(&folder, false)
         .map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
+    let guard = DemoFolder {
+        path: folder.clone(),
+        removed: false,
+    };
+    let marker = format!("{}\n", std::process::id());
+    std::fs::write(folder.join(MARKER), marker)
+        .map_err(|error| format!("cannot write {}: {error}", folder.display()))?;
     let result = race(&folder, plain, stop).await;
-    delete_folder(&folder)
-        .map_err(|error| format!("cannot delete {}: {error}", folder.display()))?;
+    guard.remove()?;
     // Without `println!`, because that crashes if the user closed the terminal.
     let _ = writeln!(
         std::io::stdout(),
@@ -192,7 +223,8 @@ async fn race(folder: &Path, plain: bool, stop: Stop) -> Result<ExitCode, String
     }
 
     let mut twinpatch = command(&process::this_program()?);
-    twinpatch.args(["demo", "--inside"]);
+    let parent = std::process::id().to_string();
+    twinpatch.args(["demo", "--inside", "--parent", &parent]);
     if plain {
         twinpatch.arg("--plain");
     }
@@ -201,10 +233,13 @@ async fn race(folder: &Path, plain: bool, stop: Stop) -> Result<ExitCode, String
     let status = tokio::select! {
         status = child.wait() => status,
         () = stopped(stop) => {
-            // Ctrl+C reaches both programs, but a normal kill only this one. The race stops its
-            // agents first, so wait for its end.
+            // Ctrl+C reaches both programs, but a normal kill or dead parent reaches only this one.
+            // Give the inner race time to restore the terminal and stop its agents before KILL.
             if let Some(id) = child.id() {
                 process::kill("TERM", &[id.to_string()]).await;
+                if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+                    process::kill("KILL", &[id.to_string()]).await;
+                }
             }
             child.wait().await
         }

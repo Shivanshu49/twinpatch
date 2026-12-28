@@ -231,6 +231,46 @@ impl Home {
         self.result_line = Some(agent::one_line(&line.into()));
     }
 
+    /// Re-opens the race summary with refreshed settings and a fresh `START_DELAY` timer.
+    pub fn reopen_race_summary(&mut self, task: String, notice: String, now: Instant) {
+        self.input = task.clone();
+        self.cursor = self.input.chars().count();
+        self.history_pos = None;
+        self.view = View::Summary {
+            task,
+            opened: now,
+            scroll: 0,
+        };
+        self.message = agent::one_line(&notice);
+    }
+
+    /// Re-opens the `/ask` summary with refreshed settings and a fresh `START_DELAY` timer.
+    pub fn reopen_ask_summary(
+        &mut self,
+        agent_name: &str,
+        prompt: String,
+        notice: String,
+        now: Instant,
+    ) {
+        let agent_index = self
+            .context
+            .all_agents
+            .iter()
+            .position(|agent| agent.name == agent_name)
+            .unwrap_or_else(|| self.default_ask_agent_index());
+        self.ask_agent = Some(agent_index);
+        self.input = prompt.clone();
+        self.cursor = self.input.chars().count();
+        self.history_pos = None;
+        self.view = View::AskSummary {
+            agent_index,
+            prompt,
+            opened: now,
+            scroll: 0,
+        };
+        self.message = agent::one_line(&notice);
+    }
+
     /// Formats the one-line result after applying one agent's patch, with the chosen twin.
     pub fn set_chosen_result(&mut self, agent_index: usize, name: &str, note: Option<&str>) {
         let twin = self.context.theme.twin(agent_index, TwinState::Chosen);
@@ -331,6 +371,12 @@ impl Home {
     }
 
     fn full_config_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('e') => {
                 self.view = View::FirstStart { scroll: 0 };
@@ -577,6 +623,12 @@ impl Home {
     }
 
     fn agents_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         let len = self.context.all_agents.len();
         if len < 2 {
             self.view = View::Prompt;
@@ -628,6 +680,12 @@ impl Home {
     }
 
     fn setup_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.view = View::Prompt;
@@ -648,6 +706,12 @@ impl Home {
     }
 
     fn stats_key(&mut self, key: KeyEvent) -> HomeAction {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HomeAction::Nothing;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.view = View::Prompt;
@@ -701,6 +765,8 @@ impl Home {
                     self.ask_agent = Some(default_idx);
                 } else {
                     self.ask_agent = Some(default_idx);
+                    self.input = arg.clone();
+                    self.cursor = self.input.chars().count();
                     self.view = View::AskSummary {
                         agent_index: default_idx,
                         prompt: arg,
@@ -1278,6 +1344,15 @@ impl Home {
         ) {
             lines.push(Line::from(format!("   {part}")));
         }
+        if !self.message.is_empty() {
+            lines.push(Line::from(""));
+            for part in wrap(&self.message, width) {
+                lines.push(
+                    Line::from(format!("   {part}"))
+                        .style(theme.accent_style().add_modifier(Modifier::BOLD)),
+                );
+            }
+        }
         if let Some(blocked) = &self.context.blocked {
             lines.push(Line::from(""));
             for part in wrap(blocked, width) {
@@ -1371,6 +1446,15 @@ impl Home {
         ] {
             for part in wrap(text, width) {
                 lines.push(Line::from(format!("   {part}")));
+            }
+        }
+        if !self.message.is_empty() {
+            lines.push(Line::from(""));
+            for part in wrap(&self.message, width) {
+                lines.push(
+                    Line::from(format!("   {part}"))
+                        .style(theme.accent_style().add_modifier(Modifier::BOLD)),
+                );
             }
         }
         if let Some(blocked) = &self.context.blocked {
@@ -2064,5 +2148,69 @@ mod tests {
 
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(home.key(ctrl_c), HomeAction::Quit);
+    }
+
+    #[test]
+    fn reopen_summary_shows_notice_and_requires_delay_again() {
+        let mut home = Home::new(sample_context(), Vec::new());
+        let mut updated = sample_context();
+        updated.race.as_mut().unwrap().check = Some("npm run test:new".into());
+        home.update_context(updated);
+
+        let t0 = Instant::now();
+        home.reopen_race_summary(
+            "Add pagination".into(),
+            "twinpatch.toml changed. Check the new settings, then press r again.".into(),
+            t0,
+        );
+        let text = render(&mut home, 80, 24);
+        assert!(text.contains("npm run test:new"), "{text}");
+        assert!(text.contains("twinpatch.toml changed"), "{text}");
+
+        // r before 300ms does not start.
+        assert_eq!(
+            press_at(
+                &mut home,
+                KeyCode::Char('r'),
+                t0 + Duration::from_millis(299)
+            ),
+            HomeAction::Nothing
+        );
+        // r at 300ms starts with the updated task.
+        assert_eq!(
+            press_at(
+                &mut home,
+                KeyCode::Char('r'),
+                t0 + Duration::from_millis(300)
+            ),
+            HomeAction::Race("Add pagination".into())
+        );
+    }
+
+    #[test]
+    fn esc_from_ask_summary_keeps_prompt_for_editing() {
+        let mut home = Home::new(sample_context(), Vec::new());
+        let t0 = Instant::now();
+        type_text(&mut home, "/ask Explain orders");
+        assert_eq!(press_at(&mut home, KeyCode::Enter, t0), HomeAction::Nothing);
+        assert!(render(&mut home, 80, 24).contains("Before ask starts"));
+
+        press(&mut home, KeyCode::Esc);
+        let text = render(&mut home, 80, 24);
+        assert!(
+            text.contains("ask claude > Explain orders"),
+            "prompt lost on Esc:\n{text}"
+        );
+    }
+
+    #[test]
+    fn ctrl_modifiers_do_not_trigger_page_actions() {
+        let mut missing = sample_context();
+        missing.suggested_config = Some("[project]\n".into());
+        let mut home = Home::new(missing, Vec::new());
+        type_text(&mut home, "/setup");
+        press(&mut home, KeyCode::Enter);
+        let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(home.key(ctrl_w), HomeAction::Nothing);
     }
 }
