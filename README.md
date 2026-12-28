@@ -1,5 +1,7 @@
 # twinpatch
 
+twinpatch is not a coding agent. It runs the coding agents you already have.
+
 twinpatch gives one coding task to Claude Code and Codex, and you compare the results and keep one.
 
 twinpatch is a terminal app. It runs on your computer, inside your project folder. There is no account, server or desktop app. You only need your own sign-in for each agent.
