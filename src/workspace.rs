@@ -407,13 +407,16 @@ impl Trial {
     }
 }
 
-/// Runs when a `Run` goes away without `remove`, for example after an error.
+/// Runs when a `Run` goes away without `remove`, for example after an error or a crash.
 impl Drop for Run {
     fn drop(&mut self) {
-        if !self.removed
-            && let Err(error) = self.remove()
-        {
-            eprintln!("warning: cleanup is not complete: {error}");
+        if !self.removed {
+            // Stop any still-running guard process groups before deleting worktrees so an agent
+            // cannot write into a folder while it is being removed.
+            process::stop_run_sync(&self.id);
+            if let Err(error) = self.remove() {
+                eprintln!("warning: cleanup is not complete: {error}");
+            }
         }
     }
 }
@@ -613,37 +616,81 @@ pub fn user_folder(variable: &str, usual: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "the variable HOME is not set".into())
 }
 
-/// Removes the runs that are left after a crash, and stops their processes.
-/// Returns one line of text for each run.
+/// Removes the runs and demo folders that are left after a crash, and stops their processes.
+/// Returns one line of text for each removed or active item.
 pub async fn clean() -> Result<Vec<String>, String> {
     let cache = cache_folder()?;
-    let entries = match std::fs::read_dir(&cache) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("cannot read {}: {error}", cache.display())),
-    };
     let mut report = Vec::new();
+    match std::fs::read_dir(&cache) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let Some(id) = entry.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if !is_id(&id) {
+                    continue;
+                }
+                let marker = std::fs::read_to_string(entry.path().join(MARKER)).unwrap_or_default();
+                let owner = marker.lines().next().and_then(|line| line.parse().ok());
+                if let Some(owner) = owner
+                    && process::is_twinpatch(owner).await?
+                {
+                    report.push(format!("{id}: still in use, so it stays"));
+                    continue;
+                }
+                report.push(match delete_lost(&id, &entry.path()).await {
+                    Ok(()) => format!("{id}: removed"),
+                    Err(error) => format!("{id}: {error}"),
+                });
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot read {}: {error}", cache.display())),
+    }
+    clean_demos(&mut report).await?;
+    Ok(report)
+}
+
+async fn clean_demos(report: &mut Vec<String>) -> Result<(), String> {
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return Ok(());
+    };
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
-        let Some(id) = entry.file_name().to_str().map(String::from) else {
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
             continue;
         };
-        if !is_id(&id) {
+        let Some(owner) = name
+            .strip_prefix("twinpatch-demo-")
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let marker = std::fs::read_to_string(entry.path().join(MARKER)).unwrap_or_default();
-        let owner = marker.lines().next().and_then(|line| line.parse().ok());
-        if let Some(owner) = owner
-            && process::is_twinpatch(owner).await?
-        {
-            report.push(format!("{id}: still in use, so it stays"));
+        let path = entry.path();
+        if !path.join(crate::demo::MARKER).is_file() {
             continue;
         }
-        report.push(match delete_lost(&id, &entry.path()).await {
-            Ok(()) => format!("{id}: removed"),
-            Err(error) => format!("{id}: {error}"),
+        let Ok(real) = path.canonicalize() else {
+            continue;
+        };
+        if real.parent() != Some(&temp) {
+            continue;
+        }
+        if process::is_twinpatch(owner).await? {
+            report.push(format!("{name}: still in use, so it stays"));
+            continue;
+        }
+        report.push(match delete_folder(&real) {
+            Ok(()) => format!("{name}: removed"),
+            Err(error) => format!("{name}: cannot delete {}: {error}", real.display()),
         });
     }
-    Ok(report)
+    Ok(())
 }
 
 async fn delete_lost(id: &str, folder: &Path) -> Result<(), String> {

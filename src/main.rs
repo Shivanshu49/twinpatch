@@ -51,6 +51,9 @@ enum Command {
         /// Internal: the race of the demo, in its temporary project
         #[arg(long, hide = true)]
         inside: bool,
+        /// Internal: stop if this parent process ends
+        #[arg(long, hide = true)]
+        parent: Option<u32>,
     },
     /// Internal: one of the two fake agents of the demo
     #[command(hide = true)]
@@ -114,13 +117,20 @@ async fn main() -> ExitCode {
         Some(Command::Demo {
             plain,
             inside: false,
-        }) => match start_demo(plain).await {
+            parent,
+        }) => match start_demo(plain, parent).await {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
-        Some(Command::Demo { plain, .. }) => race(demo::TASK, plain, true, true, None, None)
-            .await
-            .map(drop),
+        Some(Command::Demo { plain, parent, .. }) => {
+            let stop = stop_on_signal_or_parent(parent);
+            match stop {
+                Ok(stop) => race(demo::TASK, plain, true, true, None, stop, None)
+                    .await
+                    .map(drop),
+                Err(error) => Err(error),
+            }
+        }
         Some(Command::DemoAgent { name }) => demo::agent(&name).await,
         Some(Command::Init) => init(),
         Some(Command::Doctor) => doctor(),
@@ -128,9 +138,12 @@ async fn main() -> ExitCode {
             task,
             plain,
             no_cross,
-        }) => race(&task, plain, !no_cross, false, None, None)
-            .await
-            .map(drop),
+        }) => match stop_on_signal() {
+            Ok(stop) => race(&task, plain, !no_cross, false, None, stop, None)
+                .await
+                .map(drop),
+            Err(error) => Err(error),
+        },
         Some(Command::Review { task }) => review(&task).await,
         Some(Command::Team { goal }) => team(&goal).await,
         Some(Command::Stats { project }) => stats(project),
@@ -243,7 +256,8 @@ async fn session() -> Result<(), String> {
                     false,
                     true,
                     false,
-                    Some((&mut window, stop.clone())),
+                    Some(&mut window),
+                    stop.clone(),
                     session_agents.as_ref(),
                 )
                 .await
@@ -327,8 +341,9 @@ async fn ask_in_window(
 /// Starts `twinpatch demo` as a child process with an argument list, never a shell.
 async fn run_demo_child(stop: &Stop) -> Result<bool, String> {
     let program = process::this_program()?;
+    let parent = std::process::id().to_string();
     let mut child = tokio::process::Command::new(program)
-        .arg("demo")
+        .args(["demo", "--parent", &parent])
         .spawn()
         .map_err(|error| format!("cannot start the demo: {error}"))?;
     let status = tokio::select! {
@@ -682,8 +697,8 @@ fn find_program(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-async fn start_demo(plain: bool) -> Result<ExitCode, String> {
-    demo::run(plain, stop_on_signal()?).await
+async fn start_demo(plain: bool, parent: Option<u32>) -> Result<ExitCode, String> {
+    demo::run(plain, stop_on_signal_or_parent(parent)?).await
 }
 
 #[derive(Default)]
@@ -699,7 +714,8 @@ async fn race(
     plain: bool,
     cross_tests: bool,
     demo: bool,
-    session: Option<(&mut Window, Stop)>,
+    session_window: Option<&mut Window>,
+    stop: Stop,
     override_agents: Option<&[String; 2]>,
 ) -> Result<SessionRace, String> {
     let (project, mut config) = open_project()?;
@@ -715,10 +731,6 @@ async fn race(
     let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let mut screen = Plain::default();
     screen.demo = demo;
-    let (stop, session_window) = match session {
-        Some((window, stop)) => (stop, Some(window)),
-        None => (stop_on_signal()?, None),
-    };
     let mut window = None;
     if session_window.is_none() {
         if demo && is_terminal && !plain {
@@ -1071,6 +1083,11 @@ fn current_folder() -> Result<PathBuf, String> {
 /// Listens for Ctrl+C, a normal kill and a closed terminal.
 /// Without this, twinpatch would end at once and could not stop the agents.
 fn stop_on_signal() -> Result<Stop, String> {
+    stop_on_signal_or_parent(None)
+}
+
+/// Same as `stop_on_signal`, and also stops if the parent process with ID `parent` dies.
+fn stop_on_signal_or_parent(parent: Option<u32>) -> Result<Stop, String> {
     let (sender, stop) = watch::channel(false);
     for kind in [
         SignalKind::interrupt(),
@@ -1082,6 +1099,14 @@ fn stop_on_signal() -> Result<Stop, String> {
         let sender = sender.clone();
         tokio::spawn(async move {
             signals.recv().await;
+            let _ = sender.send(true);
+        });
+    }
+    if let Some(parent) = parent {
+        tokio::spawn(async move {
+            while std::os::unix::process::parent_id() == parent {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             let _ = sender.send(true);
         });
     }

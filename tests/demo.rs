@@ -152,3 +152,74 @@ PATH="$REAL" exec head "$@""#,
     assert_eq!(names, ["bin", "project"]);
     assert_clean(&project);
 }
+
+#[test]
+fn a_hard_killed_demo_leaves_no_processes_and_clean_removes_its_folder() {
+    let project = project();
+    let mut child = project.start(&["demo"]);
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"y\n").unwrap();
+    let (mut text, mut byte) = (String::new(), [0]);
+    while !text.contains("asks for permission") {
+        assert_eq!(child.stdout.as_mut().unwrap().read(&mut byte).unwrap(), 1);
+        text.push(byte[0].into());
+    }
+    // Hard kill the outer demo process. Its child (`demo --inside`) and agents must still end.
+    send_signal("KILL", child.id());
+    child.wait().unwrap();
+    let folder = project.base.to_str().unwrap().to_string();
+    wait_until("all demo processes end after SIGKILL", || {
+        let mut ps = std::process::Command::new("ps");
+        let output = ps.args(["-A", "-ww", "-o", "args="]).output().unwrap();
+        !String::from_utf8_lossy(&output.stdout).contains(&folder)
+    });
+    // `twinpatch clean` removes the leftover demo folder safely.
+    let clean = project.run(&["clean"], "");
+    assert!(clean.ok, "{clean:?}");
+    assert_nothing_left(&project);
+}
+
+#[test]
+fn demo_stops_and_deletes_its_folder_when_its_parent_dies() {
+    let project = project();
+    // Start a tiny shell parent that launches `twinpatch demo --parent $$` and waits.
+    let mut parent = std::process::Command::new("sh")
+        .current_dir(&project.root)
+        .env("HOME", &project.base)
+        .env("XDG_CACHE_HOME", project.cache())
+        .env("XDG_DATA_HOME", project.base.join("data"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("TMPDIR", &project.base)
+        .env("TWINPATCH_DEMO_FAST", "1")
+        .args([
+            "-c",
+            &format!("\"{}\" demo --parent \"$$\"; true", common::TWINPATCH),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(parent.stdin.as_mut().unwrap(), b"y\n").unwrap();
+    let (mut text, mut byte) = (String::new(), [0]);
+    while !text.contains("asks for permission") {
+        assert_eq!(parent.stdout.as_mut().unwrap().read(&mut byte).unwrap(), 1);
+        text.push(byte[0].into());
+    }
+    // Hard-kill the parent shell while keeping stdin open on the pipe (simulates a killed session).
+    send_signal("KILL", parent.id());
+    parent.wait().unwrap();
+
+    let folder = project.base.to_str().unwrap().to_string();
+    wait_until("demo stops after parent dies", || {
+        let mut ps = std::process::Command::new("ps");
+        let output = ps.args(["-A", "-ww", "-o", "args="]).output().unwrap();
+        !String::from_utf8_lossy(&output.stdout).contains(&folder)
+    });
+    wait_until("demo deletes its temp folder", || {
+        let entries = std::fs::read_dir(&project.base).unwrap();
+        let names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names == ["project"]
+    });
+    assert_clean(&project);
+}
