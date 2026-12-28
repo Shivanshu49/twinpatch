@@ -390,3 +390,45 @@ fn untracked_root_config_works_and_is_never_replaced() {
     let run = project.run(&["race", "go"], "y\n");
     assert!(!run.ok && run.err.contains("uncommitted"), "{run:?}");
 }
+
+#[test]
+fn ignored_untracked_root_config_is_never_replaced_and_saves_patch() {
+    let project = Project::new();
+    project.write(".gitignore", "twinpatch.toml\n");
+    project.commit();
+
+    let cfg = format!(
+        "[race]\nagents = [\"a\", \"b\"]\n\
+         [agents.a]\ncommand = \"\"\"{} 'write:.gitignore=\\n' 'write:twinpatch.toml=hijacked\\n'\"\"\"\n\
+         [agents.b]\ncommand = \"\"\"{} 'write:Twinpatch.toml=case-hijacked\\n'\"\"\"\n",
+        common::fake_agent().replace('\\', "\\\\"),
+        common::fake_agent().replace('\\', "\\\\"),
+    );
+    project.write("twinpatch.toml", &cfg);
+
+    // Agent `a` removes twinpatch.toml from .gitignore and writes its own twinpatch.toml.
+    let run = project.run(&["race", "go"], "y\na\n1\nq\n");
+    assert!(run.ok, "{run:?}");
+    assert!(
+        run.out.contains("also created twinpatch.toml")
+            && run.out.contains("was not replaced")
+            && run.out.contains("git apply --3way"),
+        "{run:?}"
+    );
+    assert_eq!(project.read("twinpatch.toml"), cfg);
+    let saved = project.cache().join("twinpatch/saved");
+    assert!(
+        std::fs::read_dir(&saved).is_ok_and(|mut entries| entries.next().is_some()),
+        "expected saved patch in {}",
+        saved.display()
+    );
+
+    // Case variant `Twinpatch.toml` is also refused so case-insensitive filesystems stay safe.
+    let run = project.run(&["race", "go"], "y\na\n2\nq\n");
+    assert!(run.ok, "{run:?}");
+    assert!(
+        run.out.contains("also created twinpatch.toml") && run.out.contains("was not replaced"),
+        "{run:?}"
+    );
+    assert_eq!(project.read("twinpatch.toml"), cfg);
+}

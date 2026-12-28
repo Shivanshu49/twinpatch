@@ -93,7 +93,10 @@ impl Project {
     /// Lines from `git status --porcelain` that block a race.
     /// Ignores only a new, untracked `twinpatch.toml` in the project root.
     fn blocking_changes(&self) -> Result<Vec<String>, String> {
-        let changes = git_line(&self.root, &["status", "--porcelain"])?;
+        let changes = git_line(
+            &self.root,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?;
         Ok(changes
             .lines()
             .filter(|line| !line.is_empty() && !is_untracked_root_config(line))
@@ -101,10 +104,21 @@ impl Project {
             .collect())
     }
 
-    /// True if the project root has a new, untracked `twinpatch.toml`.
+    /// True if the project root has an untracked `twinpatch.toml`, even if ignored by git.
     fn has_untracked_config(&self) -> Result<bool, String> {
-        let changes = git_line(&self.root, &["status", "--porcelain"])?;
-        Ok(changes.lines().any(is_untracked_root_config))
+        if self
+            .root
+            .join(crate::config::FILE)
+            .symlink_metadata()
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(git(
+            &self.root,
+            &["ls-files", "--error-unmatch", "--", crate::config::FILE],
+        )
+        .is_err())
     }
 
     /// The folder name of the project, for the top line of the screen.
@@ -147,7 +161,10 @@ impl Project {
         self.check_clean()?;
         let failed = |error| format!("cannot write the changes to a file: {error}");
         if self.has_untracked_config()?
-            && patch.files.iter().any(|file| file == crate::config::FILE)
+            && patch
+                .files
+                .iter()
+                .any(|file| file.eq_ignore_ascii_case(crate::config::FILE))
         {
             let saved = cache_folder()?.join("saved");
             make_folder(&saved, true).map_err(failed)?;
@@ -947,6 +964,35 @@ mod tests {
             "worktree_changed_files executed core.fsmonitor from tampered .git"
         );
         assert_eq!(count, 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn status_show_untracked_files_no_still_blocks_untracked_files() {
+        let base = std::env::temp_dir().join(format!("twinpatch-untracked-{}", std::process::id()));
+        let root = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| git(&root, args).unwrap();
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let project = Project::find(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), "keep me\n").unwrap();
+        assert!(project.check_clean().is_err());
+        assert_eq!(project.changed_files().unwrap(), 1);
+        std::fs::remove_file(root.join("secret.txt")).unwrap();
+
+        // Untracked root twinpatch.toml is still allowed and detected even under showUntrackedFiles=no.
+        std::fs::write(root.join("twinpatch.toml"), "[project]\n").unwrap();
+        assert!(project.check_clean().is_ok());
+        assert!(project.has_untracked_config().unwrap());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
