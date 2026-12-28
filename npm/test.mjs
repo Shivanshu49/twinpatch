@@ -112,3 +112,22 @@ test("launcher gives a clear error when the platform binary package is missing",
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("release workflow uses least-privilege permissions, draft release, and npm approval gate", () => {
+  const workflow = fs.readFileSync(
+    path.join(repoDir, ".github/workflows/release.yml"),
+    "utf8"
+  );
+  const top = workflow.split("\njobs:\n")[0];
+  assert.match(top, /^permissions:\n  contents: read$/m, "top-level permissions must be read-only");
+  assert.doesNotMatch(top, /contents:\s*write/, "top-level permissions must not grant contents: write");
+
+  const releaseJob = workflow.split("\n  release:\n")[1].split("\n  publish-npm:\n")[0];
+  assert.match(releaseJob, /^    permissions:\n      contents: write$/m, "release job must grant contents: write");
+  assert.match(releaseJob, /gh release create[\s\S]*--draft/, "GitHub Release must be created as a draft");
+
+  const npmJob = workflow.split("\n  publish-npm:\n")[1];
+  assert.doesNotMatch(npmJob, /id-token/, "publish-npm must not request unused id-token permission");
+  assert.match(npmJob, /^    permissions:\n      contents: read$/m, "publish-npm must keep contents: read");
+  assert.match(npmJob, /^    environment:\s*\S+/m, "publish-npm must require a GitHub Environment approval gate");
+});
