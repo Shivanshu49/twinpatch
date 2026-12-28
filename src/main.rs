@@ -173,9 +173,10 @@ async fn start_session() -> Result<(), String> {
 async fn session() -> Result<(), String> {
     let stop = stop_on_signal()?;
     let mut session_agents: Option<[String; 2]> = None;
-    let (context, prompts, warning) = build_context(session_agents.as_ref());
-    let mut home = Home::new(context, prompts);
-    if let Some(warning) = warning {
+    let loaded = build_context(session_agents.as_ref());
+    let mut reviewed = loaded.reviewed;
+    let mut home = Home::new(loaded.home, loaded.prompts);
+    if let Some(warning) = loaded.warning {
         home.set_result(format!("warning: {warning}"));
     }
     let mut window = Window::open()?;
@@ -191,16 +192,18 @@ async fn session() -> Result<(), String> {
                     config::FILE
                 );
                 session_agents = Some(pair);
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 home.set_result(message);
             }
             HomeAction::WriteConfig => {
                 let result = current_folder()
                     .and_then(|folder| Project::find(&folder))
                     .and_then(|project| config::create(&project.root));
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 match result {
                     Ok(()) => {
                         home.leave_first_start();
@@ -220,8 +223,9 @@ async fn session() -> Result<(), String> {
                     return Ok(());
                 }
                 window = Window::open()?;
-                let (context, _, _) = build_context(session_agents.as_ref());
-                home.update_context(context);
+                let loaded = build_context(session_agents.as_ref());
+                reviewed = loaded.reviewed;
+                home.update_context(loaded.home);
                 match demo_result {
                     Ok(true) => home.set_result(
                         "The demo finished. Your project and your statistics did not change.",
@@ -231,26 +235,58 @@ async fn session() -> Result<(), String> {
                 }
             }
             HomeAction::Ask { agent, prompt } => {
-                match ask_in_window(&mut window, &agent, &prompt, &stop).await {
+                let Some(saved) = reviewed.as_ref().filter(|saved| saved.matches_disk()) else {
+                    let loaded = build_context(session_agents.as_ref());
+                    reviewed = loaded.reviewed;
+                    home.update_context(loaded.home);
+                    home.reopen_ask_summary(
+                        &agent,
+                        prompt,
+                        format!(
+                            "{} changed. Check the new settings, then press r again.",
+                            config::FILE
+                        ),
+                        std::time::Instant::now(),
+                    );
+                    continue;
+                };
+                match ask_in_window(&mut window, &agent, &prompt, saved.config.clone(), &stop).await
+                {
                     Ok(SessionRace { line, quit, .. }) => {
                         if quit || *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(line);
                     }
                     Err(error) => {
                         if *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(format!("Ask failed: {error}"));
                     }
                 }
             }
             HomeAction::Race(prompt) => {
+                let Some(saved) = reviewed.as_ref().filter(|saved| saved.matches_disk()) else {
+                    let loaded = build_context(session_agents.as_ref());
+                    reviewed = loaded.reviewed;
+                    home.update_context(loaded.home);
+                    home.reopen_race_summary(
+                        prompt,
+                        format!(
+                            "{} changed. Check the new settings, then press r again.",
+                            config::FILE
+                        ),
+                        std::time::Instant::now(),
+                    );
+                    continue;
+                };
                 match race(
                     &prompt,
                     false,
@@ -258,7 +294,7 @@ async fn session() -> Result<(), String> {
                     false,
                     Some(&mut window),
                     stop.clone(),
-                    session_agents.as_ref(),
+                    Some(saved.config.clone()),
                 )
                 .await
                 {
@@ -266,8 +302,9 @@ async fn session() -> Result<(), String> {
                         if result.quit || *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         if let Some((index, name)) = result.applied {
                             home.set_chosen_result(index, &name, result.note.as_deref());
                         } else {
@@ -278,8 +315,9 @@ async fn session() -> Result<(), String> {
                         if *stop.borrow() {
                             return Ok(());
                         }
-                        let (context, _, _) = build_context(session_agents.as_ref());
-                        home.update_context(context);
+                        let loaded = build_context(session_agents.as_ref());
+                        reviewed = loaded.reviewed;
+                        home.update_context(loaded.home);
                         home.set_result(format!("Race failed: {error}"));
                     }
                 }
@@ -288,14 +326,15 @@ async fn session() -> Result<(), String> {
     }
 }
 
-/// Runs `/ask` inside the open terminal window. Nothing changes in the user's project.
+/// Runs `/ask` inside the open terminal window using the exact reviewed settings.
 async fn ask_in_window(
     window: &mut Window,
     name: &str,
     prompt: &str,
+    config: Config,
     stop: &Stop,
 ) -> Result<SessionRace, String> {
-    let (project, config) = open_project()?;
+    let project = Project::find(&current_folder()?)?;
     config.agent(name)?;
     project.check_clean()?;
     let theme = Theme::from_screen(&config.screen);
@@ -359,10 +398,37 @@ async fn run_demo_child(stop: &Stop) -> Result<bool, String> {
     Ok(status.success())
 }
 
+/// Exact settings shown on the summary, plus the raw `twinpatch.toml` text they came from.
+struct ReviewedConfig {
+    root: PathBuf,
+    raw: Option<String>,
+    config: Config,
+}
+
+impl ReviewedConfig {
+    /// True if `twinpatch.toml` on disk is still byte-for-byte identical to the reviewed version.
+    fn matches_disk(&self) -> bool {
+        Config::read_raw(&self.root).is_ok_and(|raw| raw == self.raw)
+    }
+}
+
+struct SessionContext {
+    home: HomeContext,
+    prompts: Vec<String>,
+    warning: Option<String>,
+    reviewed: Option<ReviewedConfig>,
+}
+
 /// Reads project, branch, settings, computer checks and history for the home screen.
-fn build_context(
+fn build_context(session_agents: Option<&[String; 2]>) -> SessionContext {
+    let folder = current_folder().ok();
+    build_context_in(folder.as_deref(), session_agents)
+}
+
+fn build_context_in(
+    folder: Option<&std::path::Path>,
     session_agents: Option<&[String; 2]>,
-) -> (HomeContext, Vec<String>, Option<String>) {
+) -> SessionContext {
     let (mut stats_all, mut warning) = match store::stats(None) {
         Ok((text, warn)) => (text, warn),
         Err(error) => (format!("Cannot read history: {error}\n"), None),
@@ -370,7 +436,7 @@ fn build_context(
     if let Some(warn) = &warning {
         stats_all = format!("warning: {warn}\n\n{stats_all}");
     }
-    let Ok(project) = current_folder().and_then(|folder| Project::find(&folder)) else {
+    let Some(project) = folder.and_then(|folder| Project::find(folder).ok()) else {
         let defaults = Config::default();
         let (doctor_text, _) = doctor_lines(None, &defaults);
         let context = HomeContext {
@@ -388,7 +454,12 @@ fn build_context(
             setup_report: doctor_text.join("\n"),
             ..HomeContext::default()
         };
-        return (context, Vec::new(), warning);
+        return SessionContext {
+            home: context,
+            prompts: Vec::new(),
+            warning,
+            reviewed: None,
+        };
     };
 
     let name = project.name();
@@ -431,14 +502,15 @@ fn build_context(
     let mut prompts = Vec::new();
     let setup_report;
     let mut computer_lines = Vec::new();
+    let mut reviewed = None;
 
-    match Config::load(&project.root) {
+    match Config::load_with_raw(&project.root) {
         Err(error) => {
             notice = Some(format!("Settings error: {}", agent::one_line(&error)));
             blocked = Some(format!("Fix {}: {}", config::FILE, agent::one_line(&error)));
             setup_report = format!("Settings error in {}:\n  {error}\n", config::FILE);
         }
-        Ok(mut config) => {
+        Ok((mut config, raw)) => {
             if let Some(pair) = session_agents
                 && config.agent(&pair[0]).is_ok()
                 && config.agent(&pair[1]).is_ok()
@@ -496,6 +568,11 @@ fn build_context(
                     }
                 }
             }
+            reviewed = Some(ReviewedConfig {
+                root: project.root.clone(),
+                raw,
+                config,
+            });
         }
     }
 
@@ -518,7 +595,12 @@ fn build_context(
         suggested_preview,
         needs_first_start: !has_config,
     };
-    (context, prompts, warning)
+    SessionContext {
+        home: context,
+        prompts,
+        warning,
+        reviewed,
+    }
 }
 
 fn short_config_preview(full: &str) -> Vec<String> {
@@ -716,14 +798,15 @@ async fn race(
     demo: bool,
     session_window: Option<&mut Window>,
     stop: Stop,
-    override_agents: Option<&[String; 2]>,
+    reviewed_config: Option<Config>,
 ) -> Result<SessionRace, String> {
-    let (project, mut config) = open_project()?;
-    if demo {
-        config = demo::settings()?;
-    } else if let Some(pair) = override_agents {
-        config.race.agents = pair.to_vec();
-    }
+    let (project, config) = if demo {
+        (Project::find(&current_folder()?)?, demo::settings()?)
+    } else if let Some(config) = reviewed_config {
+        (Project::find(&current_folder()?)?, config)
+    } else {
+        open_project()?
+    };
     let theme = Theme::from_screen(&config.screen);
     let names = config.racers()?;
     project.check_clean()?;
@@ -1111,4 +1194,73 @@ fn stop_on_signal_or_parent(parent: Option<u32>) -> Result<Stop, String> {
         });
     }
     Ok(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn reviewed_config_detects_changed_file_and_keeps_exact_settings() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("twinpatch-reviewed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git_in = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git_in(&["init", "-q", "-b", "main"]);
+        git_in(&["config", "user.name", "Test"]);
+        git_in(&["config", "user.email", "test@example.com"]);
+        std::fs::write(
+            root.join(config::FILE),
+            "[project]\ncheck = \"echo OLD_CHECK\"\n",
+        )
+        .unwrap();
+        git_in(&["add", "-A"]);
+        git_in(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "start"]);
+
+        let first = build_context_in(Some(&root), None);
+        let reviewed = first.reviewed.unwrap();
+        assert_eq!(
+            reviewed.config.project.check.as_deref(),
+            Some("echo OLD_CHECK")
+        );
+        assert!(reviewed.matches_disk());
+
+        // Edit twinpatch.toml on disk after the summary was built.
+        std::fs::write(
+            root.join(config::FILE),
+            "[project]\ncheck = \"echo NEW_CHECK\"\n",
+        )
+        .unwrap();
+        assert!(!reviewed.matches_disk());
+        // The reviewed snapshot still holds the exact OLD settings and never silently changes.
+        assert_eq!(
+            reviewed.config.project.check.as_deref(),
+            Some("echo OLD_CHECK")
+        );
+
+        // Rebuilding context picks up NEW_CHECK and matches disk again.
+        let second = build_context_in(Some(&root), None);
+        let reviewed2 = second.reviewed.unwrap();
+        assert_eq!(
+            reviewed2.config.project.check.as_deref(),
+            Some("echo NEW_CHECK")
+        );
+        assert!(reviewed2.matches_disk());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
