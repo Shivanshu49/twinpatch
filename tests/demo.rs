@@ -31,6 +31,18 @@ fn has(run: &Run, parts: &[&str]) {
     }
 }
 
+/// True if `ps` output (`stat=,args=`) has a live process whose command contains `expected` as
+/// consecutive whitespace-separated tokens.
+fn has_command_words(ps_output: &str, expected: &[&str]) -> bool {
+    ps_output.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some((state, args)) = words.split_first() else {
+            return false;
+        };
+        !state.starts_with('Z') && args.windows(expected.len()).any(|part| part == expected)
+    })
+}
+
 #[test]
 fn the_demo_shows_a_full_race_and_leaves_nothing() {
     let project = project();
@@ -166,16 +178,90 @@ fn a_hard_killed_demo_leaves_no_processes_and_clean_removes_its_folder() {
     // Hard kill the outer demo process. Its child (`demo --inside`) and agents must still end.
     send_signal("KILL", child.id());
     child.wait().unwrap();
+    // The agents have the folder in their command. The inner race has only the number of its parent.
     let folder = project.base.to_str().unwrap().to_string();
+    let parent_pid = child.id().to_string();
     wait_until("all demo processes end after SIGKILL", || {
         let mut ps = std::process::Command::new("ps");
-        let output = ps.args(["-A", "-ww", "-o", "args="]).output().unwrap();
-        !String::from_utf8_lossy(&output.stdout).contains(&folder)
+        let output = ps
+            .args(["-A", "-ww", "-o", "stat=,args="])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&output.stdout);
+        !list.contains(&folder)
+            && !has_command_words(&list, &["demo", "--inside", "--parent", &parent_pid])
     });
     // `twinpatch clean` removes the leftover demo folder safely.
     let clean = project.run(&["clean"], "");
     assert!(clean.ok, "{clean:?}");
     assert_nothing_left(&project);
+}
+
+#[test]
+fn clean_keeps_demo_folder_while_inner_demo_still_runs() {
+    let project = project();
+    // Run `demo --inside --parent <sh_pid>` under `sh`, whose own command does not name twinpatch.
+    // That matches the moment after SIGKILL kills the outer `twinpatch demo` while `--inside` exits.
+    let mut parent = std::process::Command::new("sh")
+        .current_dir(&project.root)
+        .env("HOME", &project.base)
+        .env("XDG_CACHE_HOME", project.cache())
+        .env("XDG_DATA_HOME", project.base.join("data"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("TMPDIR", &project.base)
+        .env("TWINPATCH_DEMO_FAST", "1")
+        .env("DEMO_BIN", common::TWINPATCH)
+        .args(["-c", r#""$DEMO_BIN" demo --inside --parent "$$"; true"#])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let owner = parent.id().to_string();
+    let expected = ["demo", "--inside", "--parent", owner.as_str()];
+    wait_until("inner demo process starts", || {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-ww", "-o", "stat=,args="])
+            .output()
+            .unwrap();
+        has_command_words(&String::from_utf8_lossy(&output.stdout), &expected)
+    });
+
+    let folder_name = format!("twinpatch-demo-{owner}");
+    let demo_folder = project.base.join(&folder_name);
+    std::fs::create_dir(&demo_folder).unwrap();
+    std::fs::write(demo_folder.join("demo.txt"), format!("{owner}\n")).unwrap();
+
+    let clean = project.run(&["clean"], "");
+    assert!(clean.ok, "{clean:?}");
+    assert!(
+        clean
+            .out
+            .contains(&format!("{folder_name}: still in use, so it stays")),
+        "{clean:?}"
+    );
+    assert!(demo_folder.exists());
+
+    // Closing stdin ends the inner demo at the first prompt, then `clean` removes its folder.
+    drop(parent.stdin.take());
+    parent.wait().unwrap();
+    wait_until("inner demo process stops", || {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-ww", "-o", "stat=,args="])
+            .output()
+            .unwrap();
+        !has_command_words(&String::from_utf8_lossy(&output.stdout), &expected)
+    });
+
+    let clean = project.run(&["clean"], "");
+    assert!(clean.ok, "{clean:?}");
+    assert!(
+        clean.out.contains(&format!("{folder_name}: removed")),
+        "{clean:?}"
+    );
+    assert!(!demo_folder.exists());
 }
 
 #[test]
@@ -211,10 +297,15 @@ fn demo_stops_and_deletes_its_folder_when_its_parent_dies() {
     parent.wait().unwrap();
 
     let folder = project.base.to_str().unwrap().to_string();
+    let parent_pid = parent.id().to_string();
     wait_until("demo stops after parent dies", || {
         let mut ps = std::process::Command::new("ps");
-        let output = ps.args(["-A", "-ww", "-o", "args="]).output().unwrap();
-        !String::from_utf8_lossy(&output.stdout).contains(&folder)
+        let output = ps
+            .args(["-A", "-ww", "-o", "stat=,args="])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&output.stdout);
+        !list.contains(&folder) && !has_command_words(&list, &["demo", "--parent", &parent_pid])
     });
     wait_until("demo deletes its temp folder", || {
         let entries = std::fs::read_dir(&project.base).unwrap();

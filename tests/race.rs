@@ -400,7 +400,7 @@ fn ignored_untracked_root_config_is_never_replaced_and_saves_patch() {
     let cfg = format!(
         "[race]\nagents = [\"a\", \"b\"]\n\
          [agents.a]\ncommand = \"\"\"{} 'write:.gitignore=\\n' 'write:twinpatch.toml=hijacked\\n'\"\"\"\n\
-         [agents.b]\ncommand = \"\"\"{} 'write:Twinpatch.toml=case-hijacked\\n'\"\"\"\n",
+         [agents.b]\ncommand = \"\"\"{} 'write:.gitignore=\\n' 'write:Twinpatch.toml=case-hijacked\\n'\"\"\"\n",
         common::fake_agent().replace('\\', "\\\\"),
         common::fake_agent().replace('\\', "\\\\"),
     );
@@ -424,6 +424,8 @@ fn ignored_untracked_root_config_is_never_replaced_and_saves_patch() {
     );
 
     // Case variant `Twinpatch.toml` is also refused so case-insensitive filesystems stay safe.
+    // Match macOS git behavior explicitly so Linux catches case-insensitive .gitignore rules too.
+    project.git(&["config", "core.ignorecase", "true"]);
     let run = project.run(&["race", "go"], "y\na\n2\nq\n");
     assert!(run.ok, "{run:?}");
     assert!(
